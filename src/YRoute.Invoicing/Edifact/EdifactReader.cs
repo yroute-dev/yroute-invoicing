@@ -24,23 +24,24 @@ internal static class EdifactReader
 
     private sealed class MessageReader
     {
-        private readonly Invoice _invoice = new();
+        private readonly Invoice _invoice = new() { InvoiceType = null, LineItems = [], TaxSummaries = [] };
         private readonly InvoiceTotals _totals = new();
-        private readonly Payment _payment = new();
+        private readonly BankAccount _account = new();
+        private readonly PaymentTerms _paymentTerms = new();
         private readonly Dictionary<string, decimal> _summary = [];
 
         // What the following segments belong to.
         private Party? _party;
         private bool _hasContact;
         private bool _isSeller;
-        private DocumentReference? _reference;
+        private InvoiceReference? _reference;
         private string? _terms;
         private CashDiscount? _discount;
-        private AllowanceCharge? _allowance;
-        private InvoiceLine? _line;
+        private AllowanceOrCharge? _allowance;
+        private LineItem? _line;
         private bool _inLineTax;
         private bool _inSummary;
-        private TaxSubtotal? _tax;
+        private TaxSummary? _tax;
 
         public MessageReader(Segment? unb, Segment unh) => _invoice.Edifact = new EdifactEnvelope
         {
@@ -68,36 +69,37 @@ internal static class EdifactReader
             switch (s.Tag)
             {
                 case "BGM":
-                    _invoice.TypeCode = s[0];
-                    _invoice.Number = s[1];
+                    _invoice.InvoiceType = s[0];
+                    _invoice.InvoiceNumber = s[1];
                     break;
-                case "DTM": ReadDate(s[0, 0], Text.Date(s[0, 1])); break;
+                case "DTM": ReadDate(s[0, 0], Text.Iso(s[0, 1])); break;
                 case "FTX": ReadText(s); break;
                 case "RFF": ReadReference(s[0, 0], s[0, 1]); break;
                 case "NAD": ReadParty(s); break;
                 case "FII" when _isSeller && s[0] is "BK" or "BF" or "BE":
-                    (_payment.Iban, _payment.AccountName) = (s[1, 0], s[1, 1]);
-                    (_payment.Bic, _payment.BankName) = (s[2, 0], s[2, 6]);
+                    (_account.Iban, _account.AccountName) = (s[1, 0], s[1, 1]);
+                    (_account.Bic, _account.BankName) = (s[2, 0], s[2, 6]);
                     break;
                 case "CTA" when _party is not null:
                     _hasContact = s[1, 1] is not null || s[1, 0] is not null;
                     _party.ContactName ??= s[1, 1] ?? s[1, 0];
                     break;
                 case "COM" when _party is not null: ReadCommunication(s[0, 0], s[0, 1]); break;
-                case "CUX" when s[0, 0] == "2" || _invoice.Currency is null: _invoice.Currency = s[0, 1]; break;
+                case "CUX" when s[0, 0] == "2" || _invoice.CurrencyCode is null: _invoice.CurrencyCode = s[0, 1]; break;
                 case "PAT":
                     (_party, _allowance, _reference) = (null, null, null);
                     _terms = s[0];
                     _discount = null;
                     if (_terms != "22") break;
                     _discount = new CashDiscount { Days = s[2, 2] is "D" && int.TryParse(s[2, 3], CultureInfo.InvariantCulture, out var d) ? d : null };
-                    _payment.CashDiscounts.Add(_discount);
+                    (_paymentTerms.CashDiscounts ??= []).Add(_discount);
                     break;
                 case "TOD": _invoice.DeliveryTerms = s[2, 0]; break;
                 case "ALC":
                     (_discount, _inLineTax) = (null, false);
-                    _allowance = new AllowanceCharge { IsCharge = s[0] == "C", ReasonCode = s[4, 0] ?? s[1, 1], Reason = s[4, 3] };
-                    (_line?.AllowancesCharges ?? _invoice.AllowancesCharges).Add(_allowance);
+                    _allowance = new AllowanceOrCharge { Type = s[0] == "C" ? AllowanceOrCharge.Charge : AllowanceOrCharge.Allowance, Qualifier = s[4, 0] ?? s[1, 1], Reason = s[4, 3] };
+                    if (_line is not null) (_line.AllowancesAndCharges ??= []).Add(_allowance);
+                    else (_invoice.AllowancesAndCharges ??= []).Add(_allowance);
                     break;
                 case "PCD":
                     if (_allowance is not null) _allowance.Percent = Text.Decimal(s[0, 1]);
@@ -128,18 +130,18 @@ internal static class EdifactReader
             }
         }
 
-        private void ReadDate(string? qualifier, DateOnly? date)
+        private void ReadDate(string? qualifier, string? date)
         {
             switch (qualifier)
             {
                 case "137": _invoice.IssueDate = date; break;
                 case "35" when _line is null: _invoice.DeliveryDate = date; break;
-                case "171" when _reference is not null: _reference.Date = date; break;
-                case "13" when _terms is not null: _payment.DueDate = date; break;
-                case "209" when _terms is not null: _payment.ValueDate = date; break;
-                case "12" when _discount is not null: _discount.Until = date; break;
-                case "194" when _line is null: _invoice.PeriodStart = date; break;
-                case "206" when _line is null: _invoice.PeriodEnd = date; break;
+                case "171" when _reference is not null: _reference.IssueDate = date; break;
+                case "13" when _terms is not null: _paymentTerms.DueDate = date; break;
+                case "209" when _terms is not null: _paymentTerms.MaturityDate = date; break;
+                case "12" when _discount is not null: _discount.DiscountDate = date; break;
+                case "194" when _line is null: _invoice.BillingPeriodStart = date; break;
+                case "206" when _line is null: _invoice.BillingPeriodEnd = date; break;
             }
         }
 
@@ -148,7 +150,8 @@ internal static class EdifactReader
             var text = Text.Clean(string.Join(" ", Enumerable.Range(0, 5).Select(i => s[3, i]).OfType<string>()));
             if (text is null) return;
             if (_line is not null) _line.Note = Text.Clean(_line.Note + " " + text);
-            else _invoice.Notes.Add(new InvoiceNote(text, s[0]));
+            // AAI is "general information", the code EDIFACT demands where EN 16931 allows none.
+            else _invoice.AddNote(text, s[0] == "AAI" ? null : s[0]);
             _invoice.Language ??= s[4];
         }
 
@@ -160,12 +163,12 @@ internal static class EdifactReader
             {
                 switch (qualifier)
                 {
-                    case "VA": _party.VatId ??= id?.Replace(" ", ""); break;
-                    case "FC": _party.TaxNumber ??= id; break;
+                    case "VA": _party.AddTaxId(TaxRegistration.Vat, id?.Replace(" ", "")); break;
+                    case "FC": _party.AddTaxId(TaxRegistration.TaxNumber, id); break;
                     case "XA": _party.RegistrationId ??= id; break;
                     // Internal customer number; more telling than the additional identification (API).
-                    case "IT": _party.Id = id ?? _party.Id; break;
-                    case "API": _party.Id ??= id; break;
+                    case "IT": _party.PartyId = id ?? _party.PartyId; break;
+                    case "API": _party.PartyId ??= id; break;
                 }
                 return;
             }
@@ -175,26 +178,27 @@ internal static class EdifactReader
             {
                 switch (qualifier)
                 {
-                    case "YC1": _invoice.BuyerReference = id; return;
+                    case "YC1": _invoice.RoutingId = id; return;
                     case "VN": _invoice.SalesOrderReference = id; return;
                     case "CT": _invoice.ContractReference = id; return;
                     case "AEP": _invoice.ProjectReference = id; return;
                     case "ON": _invoice.PurchaseOrderReference ??= id; break;
                 }
             }
-            _reference = new DocumentReference
+            _reference = new InvoiceReference
             {
-                Id = id,
-                Qualifier = qualifier,
-                Kind = qualifier switch
+                DocumentId = id,
+                RffQualifier = qualifier,
+                DocumentType = qualifier switch
                 {
-                    "ON" => ReferenceKind.Order,
-                    "DQ" or "AAK" => ReferenceKind.DeliveryNote,
-                    "IV" or "OI" => ReferenceKind.Invoice,
-                    _ => ReferenceKind.Other,
+                    "ON" => InvoiceReference.Order,
+                    "DQ" or "AAK" => InvoiceReference.DeliveryNote,
+                    "IV" or "OI" => InvoiceReference.Invoice,
+                    _ => InvoiceReference.Other,
                 },
             };
-            (_line?.References ?? _invoice.References).Add(_reference);
+            if (_line is not null) (_line.References ??= []).Add(_reference);
+            else (_invoice.References ??= []).Add(_reference);
         }
 
         private void ReadParty(Segment s)
@@ -206,12 +210,12 @@ internal static class EdifactReader
             _party = new Party
             {
                 Gln = isGln ? s[1, 0] : null,
-                Id = isGln ? null : s[1, 0],
-                IdScheme = isGln ? null : s[1, 2],
+                PartyId = isGln ? null : s[1, 0],
+                NadIdQualifier = s[1, 2],
                 Name = Join(s, 3) ?? Join(s, 2),
                 Address = new[] { s[4, 0], s[5], s[7], s[8] }.All(v => v is null) ? null : new Address
                 {
-                    Street = s[4, 0], Additional = s[4, 1], City = s[5], Region = s[6], PostalCode = s[7], CountryCode = s[8],
+                    Street = s[4, 0], Additional = s[4, 1], City = s[5], State = s[6], PostalCode = s[7], CountryCode = s[8],
                 },
             };
             _isSeller = s[0] is "SU" or "SE" or "II";
@@ -240,12 +244,12 @@ internal static class EdifactReader
             else if (_line is not null)
             {
                 if (qualifier == "203") _line.NetAmount = amount;
-                else if (qualifier == "124" && _inLineTax) _line.TaxAmount = amount;
+                else if (qualifier == "124" && _inLineTax) (_line.Tax ??= new LineItemTax { Category = "", CategoryExplicit = false }).Amount = amount;
             }
             else if (_tax is not null)
             {
-                if (qualifier == "124") _tax.TaxAmount = amount;
-                else if (qualifier is "125" or "79") _tax.TaxableAmount = amount;
+                if (qualifier == "124") _tax.TaxAmount = amount.Value;
+                else if (qualifier is "125" or "79") _tax.TaxableAmount = amount.Value;
             }
             else if (_inSummary) _summary[qualifier] = amount.Value;
         }
@@ -259,20 +263,21 @@ internal static class EdifactReader
             if (_line is not null)
             {
                 _inLineTax = true;
-                (_line.TaxRate, _line.TaxCategory) = (rate, category);
+                _line.Tax = ModelAccess.LineTax(category, rate);
+                if (_line.Tax is not null) _line.Tax.CategoryExplicit = s[5] is not null;
             }
             else if (_inSummary)
             {
-                _tax = new TaxSubtotal { Rate = rate, Category = category };
-                _invoice.Taxes.Add(_tax);
+                _tax = new TaxSummary { Rate = rate ?? 0, Category = category ?? "", TaxableAmount = 0, TaxAmount = 0 };
+                _invoice.TaxSummaries!.Add(_tax);
             }
         }
 
         private void ReadLine(Segment s)
         {
-            _line = new InvoiceLine { Id = s[0] };
+            _line = new LineItem { Id = s[0] ?? (_invoice.LineItems!.Count + 1).ToString(CultureInfo.InvariantCulture) };
             (_party, _allowance, _discount, _terms, _reference, _inLineTax) = (null, null, null, null, null, false);
-            _invoice.Lines.Add(_line);
+            _invoice.LineItems!.Add(_line);
             ReadItemId(s[2, 0], s[2, 1], isMain: true);
         }
 
@@ -281,8 +286,8 @@ internal static class EdifactReader
             if (id is null) return;
             switch (kind)
             {
-                case "SA" or "SNA" or "MF": _line!.SellerItemId ??= id; break;
-                case "BP" or "IN": _line!.BuyerItemId ??= id; break;
+                case "SA" or "SNA" or "MF": _line!.ArticleNumber ??= id; break;
+                case "BP" or "IN": _line!.BuyerReference ??= id; break;
                 case "EN" or "UP" or "SRV" or "GTIN": _line!.Gtin ??= id; break;
                 case null when isMain && id.Length is 8 or 12 or 13 or 14 && id.All(char.IsAsciiDigit): _line!.Gtin ??= id; break;
             }
@@ -290,31 +295,32 @@ internal static class EdifactReader
 
         private void Finish()
         {
-            foreach (var line in _invoice.Lines)
+            foreach (var line in _invoice.Lines())
             {
                 line.Name = Text.Clean(line.Name);
-                if (line.NetAmount is null && line.AllowancesCharges.Count == 0 && line.Quantity is { } q && line.UnitPrice is { } p)
+                if (line.NetAmount is null && line.Allowances().Count == 0 && line.Quantity is { } q && line.UnitPrice is { } p)
                     line.NetAmount = Math.Round(q * p / (line.PriceBaseQuantity is null or 0 ? 1 : line.PriceBaseQuantity.Value), 2, MidpointRounding.AwayFromZero);
             }
 
             decimal? Sum(string q) => _summary.TryGetValue(q, out var v) ? v : null;
-            _totals.LineTotal = Sum("79");
-            _totals.NetTotal = Sum("125");
+            _totals.LineNetTotal = Sum("79");
+            _totals.TaxExclusiveAmount = Sum("125");
             _totals.TaxTotal = Sum("124") ?? Sum("176");
-            _totals.GrossTotal = Sum("86") ?? Sum("77");
-            _totals.Prepaid = Sum("113");
-            _totals.Payable = Sum("9") ?? (Sum("77") ?? Sum("86")) - (Sum("113") ?? 0);
+            _totals.TaxInclusiveAmount = Sum("86") ?? Sum("77");
+            _totals.PrepaidAmount = Sum("113");
+            _totals.PayableAmount = Sum("9") ?? (Sum("77") ?? Sum("86")) - (Sum("113") ?? 0);
             ReadAllowanceTotal(Sum("131"));
             if (_summary.Count > 0) _invoice.Totals = _totals;
 
             // EDIFACT has no tax on header allowances. With a single rate on the invoice there is only one answer.
-            if (_invoice.Taxes.Count == 1)
+            if (_invoice.Taxes().Count == 1)
             {
-                foreach (var ac in _invoice.AllowancesCharges)
-                    (ac.TaxCategory, ac.TaxRate) = (_invoice.Taxes[0].Category, _invoice.Taxes[0].Rate);
+                foreach (var ac in _invoice.Allowances())
+                    (ac.TaxCategory, ac.TaxRate) = (Text.Clean(_invoice.Taxes()[0].Category), _invoice.Taxes()[0].KnownRate());
             }
-            if (_payment.Iban is not null || _payment.DueDate is not null || _payment.ValueDate is not null || _payment.CashDiscounts.Count > 0)
-                _invoice.Payment = _payment;
+            var hasTerms = _paymentTerms is not { DueDate: null, MaturityDate: null, CashDiscounts: null };
+            if (_account.Iban is not null || hasTerms)
+                _invoice.Payment = new PaymentInformation { BankAccount = _account.Iban is null ? null : _account, Terms = hasTerms ? _paymentTerms : null };
         }
 
         /// <summary>
@@ -324,8 +330,8 @@ internal static class EdifactReader
         private void ReadAllowanceTotal(decimal? balance)
         {
             if (balance is not { } b) return;
-            if (_totals is { LineTotal: { } line, NetTotal: { } net } && b != 0 && line + b != net && line - b == net) b = -b;
-            var charges = _invoice.AllowancesCharges.Where(a => a.IsCharge).Sum(a => a.Amount ?? 0);
+            if (_totals is { LineNetTotal: { } line, TaxExclusiveAmount: { } net } && b != 0 && line + b != net && line - b == net) b = -b;
+            var charges = _invoice.Allowances().Where(a => a.IsCharge).Sum(a => a.Amount ?? 0);
             if (charges > 0) _totals.ChargeTotal = charges;
             else if (b > 0) (_totals.ChargeTotal, charges) = (b, b);
             _totals.AllowanceTotal = charges - b;

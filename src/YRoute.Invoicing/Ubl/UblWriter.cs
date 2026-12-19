@@ -14,39 +14,39 @@ internal static class UblWriter
     public static byte[] Write(Invoice invoice)
     {
         // UBL has two document types. The schematron refuses credit note codes in an Invoice and the other way round.
-        var isCreditNote = InvoiceTypeCodes.IsCreditNote(invoice.TypeCode);
+        var isCreditNote = DocumentTypeCodes.IsCreditNote(invoice.InvoiceType);
         var root = new XElement((isCreditNote ? Ns.CreditNote : Ns.Invoice) + (isCreditNote ? "CreditNote" : "Invoice"),
             new XAttribute(XNamespace.Xmlns + "cac", Cac),
             new XAttribute(XNamespace.Xmlns + "cbc", Cbc));
-        var currency = invoice.Currency!;
+        var currency = invoice.CurrencyCode!;
         var payment = invoice.Payment;
 
         root.Put(Cbc + "CustomizationID", CiiWriter.XRechnung);
         root.Put(Cbc + "ProfileID", invoice.BusinessProcessId ?? CiiWriter.PeppolBilling);
-        root.Put(Cbc + "ID", invoice.Number);
+        root.Put(Cbc + "ID", invoice.InvoiceNumber);
         root.Put(Cbc + "IssueDate", Text.Iso(invoice.IssueDate));
-        if (!isCreditNote) root.Put(Cbc + "DueDate", Text.Iso(payment?.DueDate));
-        root.Put(Cbc + (isCreditNote ? "CreditNoteTypeCode" : "InvoiceTypeCode"), invoice.TypeCode);
-        foreach (var note in invoice.Notes)
+        if (!isCreditNote) root.Put(Cbc + "DueDate", Text.Iso(payment?.Terms?.DueDate));
+        root.Put(Cbc + (isCreditNote ? "CreditNoteTypeCode" : "InvoiceTypeCode"), invoice.InvoiceType);
+        foreach (var note in invoice.AllNotes())
             root.Put(Cbc + "Note", note.SubjectCode is null ? note.Text : $"#{note.SubjectCode}#{note.Text}");
         root.Put(Cbc + "DocumentCurrencyCode", currency);
-        root.Put(Cbc + "BuyerReference", invoice.BuyerReference);
-        Period(root, invoice.PeriodStart, invoice.PeriodEnd);
+        root.Put(Cbc + "BuyerReference", invoice.RoutingId);
+        Period(root, invoice.BillingPeriodStart, invoice.BillingPeriodEnd);
         root.Group(Cac + "OrderReference", o =>
         {
             // ID is mandatory in the schema; "NA" is what the Peppol rules prescribe if only the seller's number is known.
             o.Put(Cbc + "ID", invoice.PurchaseOrderReference ?? (invoice.SalesOrderReference is null ? null : "NA"));
             o.Put(Cbc + "SalesOrderID", invoice.SalesOrderReference);
         });
-        foreach (var r in invoice.References.Where(r => r.Kind == ReferenceKind.Invoice && r.Id is not null))
+        foreach (var r in invoice.Documents().Where(r => r.IsInvoice && r.DocumentId is not null))
         {
             root.Group(Cac + "BillingReference", b => b.Group(Cac + "InvoiceDocumentReference", d =>
             {
-                d.Put(Cbc + "ID", r.Id);
-                d.Put(Cbc + "IssueDate", Text.Iso(r.Date));
+                d.Put(Cbc + "ID", r.DocumentId);
+                d.Put(Cbc + "IssueDate", Text.Iso(r.IssueDate));
             }));
         }
-        Reference(root, "DespatchDocumentReference", invoice.References.FirstOrDefault(r => r.Kind == ReferenceKind.DeliveryNote)?.Id);
+        Reference(root, "DespatchDocumentReference", invoice.Documents().FirstOrDefault(r => r.DocumentType == InvoiceReference.DeliveryNote)?.DocumentId);
         // The two schemas order the next elements differently.
         if (!isCreditNote) Reference(root, "OriginatorDocumentReference", invoice.TenderReference);
         Reference(root, "ContractDocumentReference", invoice.ContractReference);
@@ -72,18 +72,18 @@ internal static class UblWriter
         WriteParty(root, "AccountingCustomerParty", invoice.Buyer, isSeller: false);
         WriteDelivery(root, invoice);
         WritePayment(root, invoice, isCreditNote);
-        foreach (var ac in Allowances.ForEn16931(invoice.AllowancesCharges, invoice.Totals?.LineTotal)) Allowance(root, ac, currency, withTax: true);
+        foreach (var ac in Allowances.ForEn16931(invoice.Allowances(), invoice.Totals?.LineNetTotal)) Allowance(root, ac, currency, withTax: true);
 
         root.Group(Cac + "TaxTotal", t =>
         {
             Amount(t, "TaxAmount", invoice.Totals?.TaxTotal, currency);
-            foreach (var tax in invoice.Taxes)
+            foreach (var tax in invoice.Taxes())
             {
                 t.Group(Cac + "TaxSubtotal", s =>
                 {
                     Amount(s, "TaxableAmount", tax.TaxableAmount, currency);
                     Amount(s, "TaxAmount", tax.TaxAmount, currency);
-                    s.Group(Cac + "TaxCategory", c => Tax(c, tax.Category, tax.Rate, tax.ExemptionReasonCode, tax.ExemptionReason, isBreakdown: true));
+                    s.Group(Cac + "TaxCategory", c => Tax(c, tax.Category, tax.KnownRate(), tax.ExemptionReasonCode, tax.ExemptionReason, isBreakdown: true));
                 });
             }
         });
@@ -92,18 +92,18 @@ internal static class UblWriter
         {
             root.Group(Cac + "LegalMonetaryTotal", m =>
             {
-                Amount(m, "LineExtensionAmount", totals.LineTotal, currency);
-                Amount(m, "TaxExclusiveAmount", totals.NetTotal, currency);
-                Amount(m, "TaxInclusiveAmount", totals.GrossTotal, currency);
+                Amount(m, "LineExtensionAmount", totals.LineNetTotal, currency);
+                Amount(m, "TaxExclusiveAmount", totals.TaxExclusiveAmount, currency);
+                Amount(m, "TaxInclusiveAmount", totals.TaxInclusiveAmount, currency);
                 Amount(m, "AllowanceTotalAmount", totals.AllowanceTotal, currency);
                 Amount(m, "ChargeTotalAmount", totals.ChargeTotal, currency);
-                Amount(m, "PrepaidAmount", totals.Prepaid, currency);
-                Amount(m, "PayableRoundingAmount", totals.Rounding, currency);
-                Amount(m, "PayableAmount", totals.Payable, currency);
+                Amount(m, "PrepaidAmount", totals.PrepaidAmount, currency);
+                Amount(m, "PayableRoundingAmount", totals.RoundingAmount, currency);
+                Amount(m, "PayableAmount", totals.PayableAmount, currency);
             });
         }
 
-        for (var i = 0; i < invoice.Lines.Count; i++) WriteLine(root, invoice.Lines[i], i + 1, currency, isCreditNote);
+        for (var i = 0; i < invoice.Lines().Count; i++) WriteLine(root, invoice.Lines()[i], i + 1, currency, isCreditNote);
         return XmlText.Write(root);
     }
 
@@ -115,7 +115,7 @@ internal static class UblWriter
             d.Group(Cac + "DeliveryLocation", l =>
             {
                 if (party.Gln is not null) l.Put(Cbc + "ID", party.Gln, "schemeID", "0088");
-                else l.Put(Cbc + "ID", party.Id, "schemeID", party.IdScheme is { Length: 4 } ? party.IdScheme : null);
+                else l.Put(Cbc + "ID", party.PartyId, "schemeID", party.PartyIdScheme is { Length: 4 } ? party.PartyIdScheme : null);
                 WriteAddress(l, "Address", party.Address);
             });
             d.Group(Cac + "DeliveryParty", p => p.Group(Cac + "PartyName", n => n.Put(Cbc + "Name", party.Name)));
@@ -129,8 +129,8 @@ internal static class UblWriter
             if (PaymentMeans.CodeFor(payment) is not { } code) return;
             m.Put(Cbc + "PaymentMeansCode", code, "name", payment.MeansText);
             // A credit note has no DueDate of its own.
-            if (isCreditNote) m.Put(Cbc + "PaymentDueDate", Text.Iso(payment.DueDate));
-            m.Put(Cbc + "PaymentID", payment.Reference);
+            if (isCreditNote) m.Put(Cbc + "PaymentDueDate", Text.Iso(payment.Terms?.DueDate));
+            m.Put(Cbc + "PaymentID", invoice.Remittance());
             if (PaymentMeans.IsCard(code))
             {
                 if (payment.CardNumber is null) return;
@@ -152,12 +152,12 @@ internal static class UblWriter
                 });
                 return;
             }
-            if (payment.Iban is null) return;
+            if (payment.BankAccount is not { Iban: { } iban } account) return;
             m.Group(Cac + "PayeeFinancialAccount", a =>
             {
-                a.Put(Cbc + "ID", payment.Iban.Replace(" ", ""));
-                a.Put(Cbc + "Name", payment.AccountName);
-                a.Group(Cac + "FinancialInstitutionBranch", b => b.Put(Cbc + "ID", payment.Bic));
+                a.Put(Cbc + "ID", iban.Replace(" ", ""));
+                a.Put(Cbc + "Name", account.AccountName);
+                a.Group(Cac + "FinancialInstitutionBranch", b => b.Put(Cbc + "ID", account.Bic));
             });
         });
         root.Group(Cac + "PaymentTerms", t => t.Put(Cbc + "Note", Skonto.TermsText(invoice)));
@@ -175,7 +175,7 @@ internal static class UblWriter
             if (party.Gln is null || isSeller)
             {
                 p.Group(Cac + "PartyIdentification",
-                    i => i.Put(Cbc + "ID", party.Id, "schemeID", party.IdScheme is { Length: 4 } ? party.IdScheme : null));
+                    i => i.Put(Cbc + "ID", party.PartyId, "schemeID", party.PartyIdScheme is { Length: 4 } ? party.PartyIdScheme : null));
             }
             p.Group(Cac + "PartyIdentification", i => i.Put(Cbc + "ID", creditorId, "schemeID", "SEPA"));
             p.Group(Cac + "PartyName", n => n.Put(Cbc + "Name", party.TradingName));
@@ -216,20 +216,20 @@ internal static class UblWriter
             a.Put(Cbc + "AdditionalStreetName", address.Additional);
             a.Put(Cbc + "CityName", address.City);
             a.Put(Cbc + "PostalZone", address.PostalCode);
-            a.Put(Cbc + "CountrySubentity", address.Region);
+            a.Put(Cbc + "CountrySubentity", address.State);
             a.Group(Cac + "Country", c => c.Put(Cbc + "IdentificationCode", address.CountryCode));
         });
     }
 
-    private static void WriteLine(XElement root, InvoiceLine line, int number, string currency, bool isCreditNote) =>
+    private static void WriteLine(XElement root, LineItem line, int number, string currency, bool isCreditNote) =>
         root.Group(Cac + (isCreditNote ? "CreditNoteLine" : "InvoiceLine"), l =>
         {
             l.Put(Cbc + "ID", line.Id ?? number.ToString(CultureInfo.InvariantCulture));
             l.Put(Cbc + "Note", line.Note);
             l.Put(Cbc + (isCreditNote ? "CreditedQuantity" : "InvoicedQuantity"), Text.Number(line.Quantity), "unitCode", Units.ToCode(line.Unit));
             Amount(l, "LineExtensionAmount", line.NetAmount, currency);
-            l.Put(Cbc + "AccountingCost", line.AccountingReference);
-            Period(l, line.PeriodStart, line.PeriodEnd);
+            l.Put(Cbc + "AccountingCost", line.AccountCode);
+            Period(l, line.BillingPeriodStart, line.BillingPeriodEnd);
             l.Group(Cac + "OrderLineReference", o => o.Put(Cbc + "LineID", line.OrderLineReference));
             if (line.ObjectId is not null)
             {
@@ -239,15 +239,15 @@ internal static class UblWriter
                     d.Put(Cbc + "DocumentTypeCode", "130");
                 });
             }
-            foreach (var ac in Allowances.ForEn16931(line.AllowancesCharges, Allowances.StartOf(line))) Allowance(l, ac, currency, withTax: false);
+            foreach (var ac in Allowances.ForEn16931(line.Allowances(), Allowances.StartOf(line))) Allowance(l, ac, currency, withTax: false);
             l.Group(Cac + "Item", i =>
             {
                 i.Put(Cbc + "Description", line.Name is null ? null : line.Description);
                 i.Put(Cbc + "Name", line.Name ?? line.Description);
-                i.Group(Cac + "BuyersItemIdentification", x => x.Put(Cbc + "ID", line.BuyerItemId));
-                i.Group(Cac + "SellersItemIdentification", x => x.Put(Cbc + "ID", line.SellerItemId));
+                i.Group(Cac + "BuyersItemIdentification", x => x.Put(Cbc + "ID", line.BuyerReference));
+                i.Group(Cac + "SellersItemIdentification", x => x.Put(Cbc + "ID", line.ArticleNumber));
                 i.Group(Cac + "StandardItemIdentification", x => x.Put(Cbc + "ID", line.Gtin, "schemeID", "0160"));
-                i.Group(Cac + "ClassifiedTaxCategory", c => Tax(c, line.TaxCategory, line.TaxRate));
+                i.Group(Cac + "ClassifiedTaxCategory", c => Tax(c, line.TaxCategory(), line.TaxRate()));
             });
             l.Group(Cac + "Price", p =>
             {
@@ -256,11 +256,11 @@ internal static class UblWriter
             });
         });
 
-    private static void Allowance(XElement parent, AllowanceCharge ac, string currency, bool withTax) =>
+    private static void Allowance(XElement parent, AllowanceOrCharge ac, string currency, bool withTax) =>
         parent.Group(Cac + "AllowanceCharge", a =>
         {
             a.Put(Cbc + "ChargeIndicator", ac.IsCharge ? "true" : "false");
-            a.Put(Cbc + "AllowanceChargeReasonCode", ac.ReasonCode);
+            a.Put(Cbc + "AllowanceChargeReasonCode", ac.Qualifier);
             a.Put(Cbc + "AllowanceChargeReason", ac.Reason);
             a.Put(Cbc + "MultiplierFactorNumeric", Text.Number(ac.Percent));
             Amount(a, "Amount", ac.Amount, currency);
@@ -279,7 +279,7 @@ internal static class UblWriter
         e.Group(Cac + "TaxScheme", s => s.Put(Cbc + "ID", "VAT"));
     }
 
-    private static void Period(XElement parent, DateOnly? start, DateOnly? end) =>
+    private static void Period(XElement parent, string? start, string? end) =>
         parent.Group(Cac + "InvoicePeriod", p =>
         {
             p.Put(Cbc + "StartDate", Text.Iso(start));

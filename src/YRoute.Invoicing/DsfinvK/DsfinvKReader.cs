@@ -42,22 +42,21 @@ internal static class DsfinvKReader
             var tse = signatures[key].FirstOrDefault();
             var invoice = new Invoice
             {
-                Number = r.Get("BON_NR") ?? r.Get("BON_ID"),
-                TypeCode = InvoiceTypeCodes.Invoice,
-                IssueDate = Text.Date(r.Get("BON_ENDE") ?? r.Get("BON_START") ?? r.Get("Z_ERSTELLUNG")),
-                Currency = registers[Closing(r)].FirstOrDefault()?.Get("KASSE_BASISWAEH_CODE") ?? "EUR",
+                InvoiceNumber = r.Get("BON_NR") ?? r.Get("BON_ID"),
+                InvoiceType = DocumentTypeCodes.Invoice,
+                IssueDate = Text.Iso(r.Get("BON_ENDE") ?? r.Get("BON_START") ?? r.Get("Z_ERSTELLUNG")),
+                CurrencyCode = registers[Closing(r)].FirstOrDefault()?.Get("KASSE_BASISWAEH_CODE") ?? "EUR",
                 Seller = closing is null ? null : new Party
                 {
                     Name = closing.Get("NAME"),
-                    TaxNumber = closing.Get("STNR"),
-                    VatId = closing.Get("USTID"),
+                    TaxRegistrations = TaxIds(closing.Get("USTID"), closing.Get("STNR")),
                     Address = Address(closing, ""),
                 },
                 Buyer = r.Get("KUNDE_NAME") is not { } customer ? null : new Party
                 {
                     Name = customer,
-                    Id = r.Get("KUNDE_ID"),
-                    VatId = r.Get("KUNDE_USTID"),
+                    PartyId = r.Get("KUNDE_ID"),
+                    TaxRegistrations = TaxIds(r.Get("KUNDE_USTID"), null),
                     Address = Address(r, "KUNDE_"),
                 },
                 CashRegister = new CashRegisterData
@@ -71,34 +70,34 @@ internal static class DsfinvKReader
                     TseEnd = tse?.Get("TSE_TA_ENDE"),
                     TseSignature = tse?.Get("TSE_TA_SIG"),
                 },
-                Lines = lines[key].SelectMany(l => ReadLine(l, lineTaxes[(key, l.Get("POS_ZEILE"))].ToList(), rateOf)).ToList(),
-                Taxes = taxes[key].Select(t =>
+                LineItems = lines[key].SelectMany(l => ReadLine(l, lineTaxes[(key, l.Get("POS_ZEILE"))].ToList(), rateOf)).ToList(),
+                TaxSummaries = taxes[key].Select(t =>
                 {
                     var (category, rate) = Tax(t.Get("UST_SCHLUESSEL"), rateOf);
-                    return new TaxSubtotal
+                    return new TaxSummary
                     {
-                        Category = category,
-                        Rate = rate,
-                        TaxableAmount = Round(t.Num("BON_NETTO")),
-                        TaxAmount = Round(t.Num("BON_UST")),
+                        Category = category ?? "",
+                        Rate = rate ?? 0,
+                        TaxableAmount = Round(t.Num("BON_NETTO")) ?? 0,
+                        TaxAmount = Round(t.Num("BON_UST")) ?? 0,
                     };
                 }).ToList(),
             };
-            if (r.Get("BON_NOTIZ") is { } note) invoice.Notes.Add(new InvoiceNote(note));
+            invoice.AddNote(r.Get("BON_NOTIZ"));
 
-            var tax = invoice.Taxes.Sum(t => t.TaxAmount ?? 0);
-            var net = invoice.Taxes.Count > 0 ? invoice.Taxes.Sum(t => t.TaxableAmount ?? 0) : invoice.Lines.Sum(l => l.NetAmount ?? 0);
+            var tax = invoice.Taxes().Sum(t => t.TaxAmount);
+            var net = invoice.Taxes().Count > 0 ? invoice.Taxes().Sum(t => t.TaxableAmount) : invoice.Lines().Sum(l => l.NetAmount ?? 0);
             var gross = Round(r.Num("UMS_BRUTTO")) ?? net + tax;
             // "Keine" means: not paid at the till.
             var paid = Round(payments[key].Where(p => p.Get("ZAHLART_TYP") != "Keine").Sum(p => p.Num("BASISWAEH_BETRAG") ?? 0)) ?? 0;
             invoice.Totals = new InvoiceTotals
             {
-                LineTotal = invoice.Lines.Sum(l => l.NetAmount ?? 0),
-                NetTotal = net,
+                LineNetTotal = invoice.Lines().Sum(l => l.NetAmount ?? 0),
+                TaxExclusiveAmount = net,
                 TaxTotal = tax,
-                GrossTotal = gross,
-                Prepaid = paid,
-                Payable = gross - paid,
+                TaxInclusiveAmount = gross,
+                PrepaidAmount = paid,
+                PayableAmount = gross - paid,
             };
             return invoice;
         }).ToList();
@@ -106,29 +105,42 @@ internal static class DsfinvKReader
     }
 
     /// <summary>One line per VAT key: a set menu may contain food and drinks at different rates.</summary>
-    private static IEnumerable<InvoiceLine> ReadLine(Row line, List<Row> taxes, ILookup<string?, decimal?> rateOf)
+    private static IEnumerable<LineItem> ReadLine(Row line, List<Row> taxes, ILookup<string?, decimal?> rateOf)
     {
         for (var i = 0; i < taxes.Count; i++)
         {
             var (category, rate) = Tax(taxes[i].Get("UST_SCHLUESSEL"), rateOf);
             var quantity = line.Num("MENGE") is { } q and not 0 ? q : 1;
             var net = taxes[i].Num("POS_NETTO");
-            yield return new InvoiceLine
+            yield return new LineItem
             {
-                Id = taxes.Count == 1 ? line.Get("POS_ZEILE") : $"{line.Get("POS_ZEILE")}.{i + 1}",
+                Id = taxes.Count == 1 ? line.Get("POS_ZEILE") ?? "1" : $"{line.Get("POS_ZEILE")}.{i + 1}",
                 Name = line.Get("ARTIKELTEXT") ?? line.Get("GV_NAME") ?? line.Get("GV_TYP"),
-                SellerItemId = line.Get("ART_NR"),
+                ArticleNumber = line.Get("ART_NR"),
                 Gtin = line.Get("GTIN"),
                 Quantity = quantity,
                 Unit = line.Get("EINHEIT"),
                 // The export states gross prices only; the net price follows from the net amount of the line.
                 UnitPrice = net is { } n ? Math.Round(n / quantity, 6) : null,
                 NetAmount = Round(net),
-                TaxAmount = Round(taxes[i].Num("POS_UST")),
-                TaxCategory = category,
-                TaxRate = rate,
+                Tax = LineTax(category, rate, Round(taxes[i].Num("POS_UST")), taxes[i].Get("UST_SCHLUESSEL")),
             };
         }
+    }
+
+    private static LineItemTax? LineTax(string? category, decimal? rate, decimal? amount, string? key)
+    {
+        var tax = ModelAccess.LineTax(category, rate, amount);
+        if (tax is not null && int.TryParse(key, out var code)) tax.TaxCode = code;
+        return tax;
+    }
+
+    private static List<TaxRegistration>? TaxIds(string? vatId, string? taxNumber)
+    {
+        var party = new Party();
+        party.SetTaxId(TaxRegistration.Vat, vatId);
+        party.SetTaxId(TaxRegistration.TaxNumber, taxNumber);
+        return party.TaxRegistrations;
     }
 
     /// <summary>

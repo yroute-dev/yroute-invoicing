@@ -39,10 +39,10 @@ public class AiInvoiceReaderTests
         Assert.Contains("\"uncertainFields\"", client.Text);
         var i = result.Invoice;
         Assert.Equal(["number"], result.UncertainFields);
-        Assert.Equal(("381", "EUR", "DE123456789", "DE89370400440532013000"), (i.TypeCode, i.Currency, i.Seller!.VatId, i.Payment!.Iban));
+        Assert.Equal(("381", "EUR", "DE123456789", "DE89370400440532013000"), (i.InvoiceType, i.CurrencyCode, i.Seller!.VatId, i.Payment!.BankAccount!.Iban));
         // Gross prices become net, and the discount is counted once.
-        Assert.Equal((10m, 19m, 1m), (i.Lines[0].UnitPrice, i.Lines[0].NetAmount, i.Lines[0].AllowancesCharges.Single().Amount));
-        Assert.Equal((19m, 1m, 18m, 1.26m, 19.26m), (i.Totals!.LineTotal, i.Totals.AllowanceTotal, i.Totals.NetTotal, i.Totals.TaxTotal, i.Totals.Payable));
+        Assert.Equal((10m, 19m, 1m), (i.LineItems![0].UnitPrice, i.LineItems![0].NetAmount, i.LineItems![0].AllowancesAndCharges!.Single().Amount));
+        Assert.Equal((19m, 1m, 18m, 1.26m, 19.26m), (i.Totals!.LineNetTotal, i.Totals.AllowanceTotal, i.Totals.TaxExclusiveAmount, i.Totals.TaxTotal, i.Totals.PayableAmount));
         Assert.DoesNotContain(InvoiceValidator.Validate(i), x => x.Severity == IssueSeverity.Error);
     }
 
@@ -50,7 +50,7 @@ public class AiInvoiceReaderTests
     public async Task Converter_uses_the_reader_for_files_without_data()
     {
         Assert.Equal(InvoiceFormat.Pdf, InvoiceConverter.DetectFormat(PlainPdf()));
-        Assert.Equal("G-1", (await new InvoiceConverter(new AiInvoiceReader(new FakeClient(Answer))).ReadAsync(PlainPdf())).Number);
+        Assert.Equal("G-1", (await new InvoiceConverter(new AiInvoiceReader(new FakeClient(Answer))).ReadAsync(PlainPdf())).InvoiceNumber);
         await Assert.ThrowsAsync<InvoiceFormatException>(() => Samples.Read(PlainPdf()));
     }
 
@@ -78,7 +78,7 @@ public class AiInvoiceReaderTests
     {
         var answer = """Here it is: {"number":"1","grossTotal":"19.26","allowancesCharges":[{"isCharge":null,"amount":"2"}],"extra":1}""";
         var invoice = (await new AiInvoiceReader(new FakeClient(answer)).ReadAsync(PlainPdf())).Invoice;
-        Assert.Equal((19.26m, 2m, false), (invoice.Totals!.GrossTotal, invoice.AllowancesCharges[0].Amount, invoice.AllowancesCharges[0].IsCharge));
+        Assert.Equal((19.26m, 2m, false), (invoice.Totals!.TaxInclusiveAmount, invoice.AllowancesAndCharges![0].Amount, invoice.AllowancesAndCharges![0].IsCharge));
     }
 
     [Theory]

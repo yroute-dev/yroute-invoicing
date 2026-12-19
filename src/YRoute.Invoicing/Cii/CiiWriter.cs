@@ -30,10 +30,10 @@ internal static class CiiWriter
 
         root.Group(Ns.Rsm + "ExchangedDocument", d =>
         {
-            d.Put(Ram + "ID", invoice.Number);
-            d.Put(Ram + "TypeCode", invoice.TypeCode);
+            d.Put(Ram + "ID", invoice.InvoiceNumber);
+            d.Put(Ram + "TypeCode", invoice.InvoiceType);
             Date(d, "IssueDateTime", invoice.IssueDate);
-            foreach (var note in invoice.Notes)
+            foreach (var note in invoice.AllNotes())
             {
                 d.Group(Ram + "IncludedNote", n =>
                 {
@@ -45,7 +45,7 @@ internal static class CiiWriter
 
         root.Group(Ns.Rsm + "SupplyChainTradeTransaction", t =>
         {
-            for (var i = 0; i < invoice.Lines.Count; i++) WriteLine(t, invoice.Lines[i], i + 1);
+            for (var i = 0; i < invoice.Lines().Count; i++) WriteLine(t, invoice.Lines()[i], i + 1);
             WriteAgreement(t, invoice);
             WriteDelivery(t, invoice);
             WriteSettlement(t, invoice);
@@ -53,7 +53,7 @@ internal static class CiiWriter
         return XmlText.Write(root);
     }
 
-    private static void WriteLine(XElement transaction, InvoiceLine line, int number) =>
+    private static void WriteLine(XElement transaction, LineItem line, int number) =>
         transaction.Group(Ram + "IncludedSupplyChainTradeLineItem", l =>
         {
             l.Group(Ram + "AssociatedDocumentLineDocument", d =>
@@ -64,8 +64,8 @@ internal static class CiiWriter
             l.Group(Ram + "SpecifiedTradeProduct", p =>
             {
                 p.Put(Ram + "GlobalID", line.Gtin, "schemeID", "0160");
-                p.Put(Ram + "SellerAssignedID", line.SellerItemId);
-                p.Put(Ram + "BuyerAssignedID", line.BuyerItemId);
+                p.Put(Ram + "SellerAssignedID", line.ArticleNumber);
+                p.Put(Ram + "BuyerAssignedID", line.BuyerReference);
                 p.Put(Ram + "Name", line.Name ?? line.Description);
                 p.Put(Ram + "Description", line.Name is null ? null : line.Description);
             });
@@ -82,20 +82,20 @@ internal static class CiiWriter
                 d => d.Put(Ram + "BilledQuantity", Text.Number(line.Quantity), "unitCode", Units.ToCode(line.Unit)));
             l.Group(Ram + "SpecifiedLineTradeSettlement", s =>
             {
-                s.Group(Ram + "ApplicableTradeTax", x => Tax(x, line.TaxCategory, line.TaxRate));
-                Period(s, line.PeriodStart, line.PeriodEnd);
-                foreach (var ac in Allowances.ForEn16931(line.AllowancesCharges, Allowances.StartOf(line))) Allowance(s, ac, withTax: false);
+                s.Group(Ram + "ApplicableTradeTax", x => Tax(x, line.TaxCategory(), line.TaxRate()));
+                Period(s, line.BillingPeriodStart, line.BillingPeriodEnd);
+                foreach (var ac in Allowances.ForEn16931(line.Allowances(), Allowances.StartOf(line))) Allowance(s, ac, withTax: false);
                 s.Group(Ram + "SpecifiedTradeSettlementLineMonetarySummation",
                     m => m.Put(Ram + "LineTotalAmount", Text.Amount(line.NetAmount)));
                 TypedReference(s, line.ObjectId, "130");
-                s.Group(Ram + "ReceivableSpecifiedTradeAccountingAccount", r => r.Put(Ram + "ID", line.AccountingReference));
+                s.Group(Ram + "ReceivableSpecifiedTradeAccountingAccount", r => r.Put(Ram + "ID", line.AccountCode));
             });
         });
 
     private static void WriteAgreement(XElement transaction, Invoice invoice) =>
         transaction.Group(Ram + "ApplicableHeaderTradeAgreement", a =>
         {
-            a.Put(Ram + "BuyerReference", invoice.BuyerReference);
+            a.Put(Ram + "BuyerReference", invoice.RoutingId);
             WriteParty(a, "SellerTradeParty", invoice.Seller, isSeller: true);
             WriteParty(a, "BuyerTradeParty", invoice.Buyer, isSeller: false);
             Reference(a, "SellerOrderReferencedDocument", invoice.SalesOrderReference);
@@ -128,7 +128,7 @@ internal static class CiiWriter
         }
         delivery.Group(Ram + "ActualDeliverySupplyChainEvent", e => Date(e, "OccurrenceDateTime", invoice.DeliveryDate));
         Reference(delivery, "DespatchAdviceReferencedDocument",
-            invoice.References.FirstOrDefault(r => r.Kind == ReferenceKind.DeliveryNote)?.Id);
+            invoice.Documents().FirstOrDefault(r => r.DocumentType == InvoiceReference.DeliveryNote)?.DocumentId);
     }
 
     private static void WriteSettlement(XElement transaction, Invoice invoice) =>
@@ -137,8 +137,8 @@ internal static class CiiWriter
             var payment = invoice.Payment;
             var isDebit = PaymentMeans.IsDirectDebit(payment?.MeansCode);
             if (isDebit) s.Put(Ram + "CreditorReferenceID", payment!.CreditorId);
-            s.Put(Ram + "PaymentReference", payment?.Reference);
-            s.Put(Ram + "InvoiceCurrencyCode", invoice.Currency);
+            s.Put(Ram + "PaymentReference", invoice.Remittance());
+            s.Put(Ram + "InvoiceCurrencyCode", invoice.CurrencyCode);
             s.Group(Ram + "SpecifiedTradeSettlementPaymentMeans", m =>
             {
                 if (PaymentMeans.CodeFor(payment) is not { } code) return;
@@ -158,15 +158,15 @@ internal static class CiiWriter
                     m.Group(Ram + "PayerPartyDebtorFinancialAccount", a => a.Put(Ram + "IBANID", payment.DebitedIban?.Replace(" ", "")));
                     return;
                 }
-                if (payment.Iban is null) return;
+                if (payment.BankAccount is not { Iban: { } iban } account) return;
                 m.Group(Ram + "PayeePartyCreditorFinancialAccount", a =>
                 {
-                    a.Put(Ram + "IBANID", payment.Iban.Replace(" ", ""));
-                    a.Put(Ram + "AccountName", payment.AccountName);
+                    a.Put(Ram + "IBANID", iban.Replace(" ", ""));
+                    a.Put(Ram + "AccountName", account.AccountName);
                 });
-                m.Group(Ram + "PayeeSpecifiedCreditorFinancialInstitution", b => b.Put(Ram + "BICID", payment.Bic));
+                m.Group(Ram + "PayeeSpecifiedCreditorFinancialInstitution", b => b.Put(Ram + "BICID", account.Bic));
             });
-            foreach (var tax in invoice.Taxes)
+            foreach (var tax in invoice.Taxes())
             {
                 s.Group(Ram + "ApplicableTradeTax", x =>
                 {
@@ -177,40 +177,40 @@ internal static class CiiWriter
                     x.Put(Ram + "CategoryCode", TaxCategories.ToEn16931(tax.Category));
                     x.Put(Ram + "ExemptionReasonCode", tax.ExemptionReasonCode);
                     // XRechnung wants the rate even where there is none (BR-DE-14).
-                    x.Put(Ram + "RateApplicablePercent", tax.Category == TaxCategories.NotSubject ? "0" : Text.Number(tax.Rate));
+                    x.Put(Ram + "RateApplicablePercent", Text.Number(tax.KnownRate()));
                 });
             }
-            Period(s, invoice.PeriodStart, invoice.PeriodEnd);
-            foreach (var ac in Allowances.ForEn16931(invoice.AllowancesCharges, invoice.Totals?.LineTotal)) Allowance(s, ac, withTax: true);
+            Period(s, invoice.BillingPeriodStart, invoice.BillingPeriodEnd);
+            foreach (var ac in Allowances.ForEn16931(invoice.Allowances(), invoice.Totals?.LineNetTotal)) Allowance(s, ac, withTax: true);
             s.Group(Ram + "SpecifiedTradePaymentTerms", t =>
             {
                 t.Put(Ram + "Description", Skonto.TermsText(invoice));
-                Date(t, "DueDateDateTime", payment?.DueDate);
+                Date(t, "DueDateDateTime", payment?.Terms?.DueDate);
                 if (isDebit) t.Put(Ram + "DirectDebitMandateID", payment!.MandateReference);
             });
             if (invoice.Totals is { } totals)
             {
                 s.Group(Ram + "SpecifiedTradeSettlementHeaderMonetarySummation", m =>
                 {
-                    m.Put(Ram + "LineTotalAmount", Text.Amount(totals.LineTotal));
+                    m.Put(Ram + "LineTotalAmount", Text.Amount(totals.LineNetTotal));
                     m.Put(Ram + "ChargeTotalAmount", Text.Amount(totals.ChargeTotal));
                     m.Put(Ram + "AllowanceTotalAmount", Text.Amount(totals.AllowanceTotal));
-                    m.Put(Ram + "TaxBasisTotalAmount", Text.Amount(totals.NetTotal));
-                    m.Put(Ram + "TaxTotalAmount", Text.Amount(totals.TaxTotal), "currencyID", invoice.Currency);
-                    m.Put(Ram + "RoundingAmount", Text.Amount(totals.Rounding));
-                    m.Put(Ram + "GrandTotalAmount", Text.Amount(totals.GrossTotal));
-                    m.Put(Ram + "TotalPrepaidAmount", Text.Amount(totals.Prepaid));
-                    m.Put(Ram + "DuePayableAmount", Text.Amount(totals.Payable));
+                    m.Put(Ram + "TaxBasisTotalAmount", Text.Amount(totals.TaxExclusiveAmount));
+                    m.Put(Ram + "TaxTotalAmount", Text.Amount(totals.TaxTotal), "currencyID", invoice.CurrencyCode);
+                    m.Put(Ram + "RoundingAmount", Text.Amount(totals.RoundingAmount));
+                    m.Put(Ram + "GrandTotalAmount", Text.Amount(totals.TaxInclusiveAmount));
+                    m.Put(Ram + "TotalPrepaidAmount", Text.Amount(totals.PrepaidAmount));
+                    m.Put(Ram + "DuePayableAmount", Text.Amount(totals.PayableAmount));
                 });
             }
-            foreach (var r in invoice.References.Where(r => r.Kind == ReferenceKind.Invoice && r.Id is not null))
+            foreach (var r in invoice.Documents().Where(r => r.IsInvoice && r.DocumentId is not null))
             {
                 s.Group(Ram + "InvoiceReferencedDocument", d =>
                 {
-                    d.Put(Ram + "IssuerAssignedID", r.Id);
-                    if (r.Date is { } date)
+                    d.Put(Ram + "IssuerAssignedID", r.DocumentId);
+                    if (Text.Compact(r.IssueDate) is { } date)
                         d.Add(new XElement(Ram + "FormattedIssueDateTime",
-                            new XElement(Ns.Qdt + "DateTimeString", new XAttribute("format", "102"), Text.Compact(date))));
+                            new XElement(Ns.Qdt + "DateTimeString", new XAttribute("format", "102"), date)));
                 });
             }
         });
@@ -245,10 +245,10 @@ internal static class CiiWriter
     private static void PartyIds(XElement parent, Party party)
     {
         // Only four digit ISO 6523 schemes are allowed here; EDIFACT agencies such as "92" are not.
-        var global = party.IdScheme is { Length: 4 };
-        if (!global) parent.Put(Ram + "ID", party.Id);
+        var global = party.PartyIdScheme is { Length: 4 };
+        if (!global) parent.Put(Ram + "ID", party.PartyId);
         if (party.Gln is not null) parent.Put(Ram + "GlobalID", party.Gln, "schemeID", "0088");
-        else if (global) parent.Put(Ram + "GlobalID", party.Id, "schemeID", party.IdScheme);
+        else if (global) parent.Put(Ram + "GlobalID", party.PartyId, "schemeID", party.PartyIdScheme);
     }
 
     private static void WriteAddress(XElement parent, Address? address)
@@ -261,18 +261,18 @@ internal static class CiiWriter
             a.Put(Ram + "LineTwo", address.Additional);
             a.Put(Ram + "CityName", address.City);
             a.Put(Ram + "CountryID", address.CountryCode);
-            a.Put(Ram + "CountrySubDivisionName", address.Region);
+            a.Put(Ram + "CountrySubDivisionName", address.State);
         });
     }
 
-    private static void Allowance(XElement parent, AllowanceCharge ac, bool withTax) =>
+    private static void Allowance(XElement parent, AllowanceOrCharge ac, bool withTax) =>
         parent.Group(Ram + "SpecifiedTradeAllowanceCharge", a =>
         {
             a.Add(new XElement(Ram + "ChargeIndicator", new XElement(Ns.Udt + "Indicator", ac.IsCharge ? "true" : "false")));
             a.Put(Ram + "CalculationPercent", Text.Number(ac.Percent));
             a.Put(Ram + "BasisAmount", Text.Amount(ac.BaseAmount));
             a.Put(Ram + "ActualAmount", Text.Amount(ac.Amount));
-            a.Put(Ram + "ReasonCode", ac.ReasonCode);
+            a.Put(Ram + "ReasonCode", ac.Qualifier);
             a.Put(Ram + "Reason", ac.Reason);
             if (withTax) a.Group(Ram + "CategoryTradeTax", t => Tax(t, ac.TaxCategory, ac.TaxRate));
         });
@@ -284,7 +284,7 @@ internal static class CiiWriter
         if (category != TaxCategories.NotSubject) e.Put(Ram + "RateApplicablePercent", Text.Number(rate));
     }
 
-    private static void Period(XElement parent, DateOnly? start, DateOnly? end) =>
+    private static void Period(XElement parent, string? start, string? end) =>
         parent.Group(Ram + "BillingSpecifiedPeriod", p =>
         {
             Date(p, "StartDateTime", start);
@@ -304,9 +304,9 @@ internal static class CiiWriter
         });
     }
 
-    private static void Date(XElement parent, string name, DateOnly? date)
+    private static void Date(XElement parent, string name, string? date)
     {
-        if (date is { } d)
-            parent.Add(new XElement(Ram + name, new XElement(Ns.Udt + "DateTimeString", new XAttribute("format", "102"), Text.Compact(d))));
+        if (Text.Compact(date) is { } d)
+            parent.Add(new XElement(Ram + name, new XElement(Ns.Udt + "DateTimeString", new XAttribute("format", "102"), d)));
     }
 }

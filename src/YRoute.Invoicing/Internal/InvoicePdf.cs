@@ -15,23 +15,23 @@ internal static class InvoicePdf
 
     public static byte[] Create(Invoice invoice, byte[] xml, DateTimeOffset now, string? title)
     {
-        title ??= invoice.TypeCode switch
+        title ??= invoice.InvoiceType switch
         {
-            InvoiceTypeCodes.Partial => "Teilrechnung",
-            InvoiceTypeCodes.CreditNote => "Gutschrift (Rechnungskorrektur)",
-            InvoiceTypeCodes.Corrected => "Rechnungskorrektur",
-            InvoiceTypeCodes.Prepayment => "Anzahlungsrechnung",
-            InvoiceTypeCodes.SelfBilled => "Gutschrift (Gutschriftverfahren)",
+            DocumentTypeCodes.Partial => "Teilrechnung",
+            DocumentTypeCodes.CreditNote => "Gutschrift (Rechnungskorrektur)",
+            DocumentTypeCodes.Corrected => "Rechnungskorrektur",
+            DocumentTypeCodes.Prepayment => "Anzahlungsrechnung",
+            DocumentTypeCodes.SelfBilled => "Gutschrift (Gutschriftverfahren)",
             _ => "Rechnung",
         };
         var page = new Layout();
         Head(page, invoice, title);
         Lines(page, invoice);
         Totals(page, invoice);
-        Payment(page, invoice);
-        foreach (var note in invoice.Notes) page.Paragraph(note.Text);
-        page.Footer($"{title} {invoice.Number}");
-        return page.Pdf.Build($"{title} {invoice.Number}", invoice.Seller?.Name ?? "", xml, now);
+        PaymentInfo(page, invoice);
+        foreach (var note in invoice.AllNotes()) page.Paragraph(note.Text);
+        page.Footer($"{title} {invoice.InvoiceNumber}");
+        return page.Pdf.Build($"{title} {invoice.InvoiceNumber}", invoice.Seller?.Name ?? "", xml, now);
     }
 
     private static void Head(Layout page, Invoice invoice, string title)
@@ -53,11 +53,11 @@ internal static class InvoicePdf
         page.Y = start;
         foreach (var (label, value) in new (string, string?)[]
                  {
-                     ("Nummer", invoice.Number), ("Datum", Date(invoice.IssueDate)), ("Lieferdatum", Date(invoice.DeliveryDate)),
-                     ("Zeitraum", Join(" – ", Date(invoice.PeriodStart), Date(invoice.PeriodEnd))), ("Kundennummer", buyer?.Id),
+                     ("Nummer", invoice.InvoiceNumber), ("Datum", Date(invoice.IssueDate)), ("Lieferdatum", Join(" – ", Date(invoice.DeliveryDate), Date(invoice.DeliveryDateEnd))),
+                     ("Zeitraum", Join(" – ", Date(invoice.BillingPeriodStart), Date(invoice.BillingPeriodEnd))), ("Kundennummer", buyer?.PartyId),
                      ("Bestellung", invoice.PurchaseOrderReference), ("Auftrag", invoice.SalesOrderReference), ("Vertrag", invoice.ContractReference),
-                     ("Projekt", invoice.ProjectReference), ("Käuferreferenz", invoice.BuyerReference),
-                     ("Bezug", Join(", ", invoice.References.Where(r => r.Kind == ReferenceKind.Invoice).Select(r => r.Id).ToArray())),
+                     ("Projekt", invoice.ProjectReference), ("Käuferreferenz", invoice.RoutingId),
+                     ("Bezug", Join(", ", invoice.Documents().Where(r => r.IsInvoice).Select(r => r.DocumentId).ToArray())),
                  })
         {
             if (value is null) continue;
@@ -76,20 +76,20 @@ internal static class InvoicePdf
     {
         page.OnNewPage = () => Header(page);
         Header(page);
-        for (var i = 0; i < invoice.Lines.Count; i++)
+        for (var i = 0; i < invoice.Lines().Count; i++)
         {
-            var line = invoice.Lines[i];
-            var ids = Join(" · ", Label("Art.-Nr.", line.SellerItemId), Label("Ihre Art.-Nr.", line.BuyerItemId), Label("GTIN", line.Gtin));
+            var line = invoice.Lines()[i];
+            var ids = Join(" · ", Label("Art.-Nr.", line.ArticleNumber), Label("Ihre Art.-Nr.", line.BuyerReference), Label("GTIN", line.Gtin));
             page.Reserve(ids is null ? 14 : 26);
             page.Write(Left, line.Id ?? (i + 1).ToString(CultureInfo.InvariantCulture), 9);
             page.Write(QuantityRight, Join(" ", Number(line.Quantity), Unit(line.Unit)), 9, right: true);
             page.Write(PriceRight, Join(" / ", Number(line.UnitPrice, 2), line.PriceBaseQuantity is null or 1 ? null : Number(line.PriceBaseQuantity)), 9, right: true);
-            page.Write(TaxRight, line.TaxRate is null ? null : Number(line.TaxRate) + " %", 9, right: true);
+            page.Write(TaxRight, line.TaxRate() is null ? null : Number(line.TaxRate()) + " %", 9, right: true);
             page.Write(Right, Number(line.NetAmount, 2), 9, right: true);
             page.Paragraph(line.Name ?? line.Description, 9, gap: 0, left: 84, right: 280);
             foreach (var text in new[] { ids, line.Name is null ? null : line.Description, line.Note })
                 page.Paragraph(text, 7.5, gap: 0, left: 84, right: 280);
-            foreach (var ac in line.AllowancesCharges) page.Paragraph(Describe(ac) + ": " + Signed(ac), 7.5, gap: 0, left: 84, right: 280);
+            foreach (var ac in line.Allowances()) page.Paragraph(Describe(ac) + ": " + Signed(ac), 7.5, gap: 0, left: 84, right: 280);
             page.Y += 5;
         }
         page.OnNewPage = null;
@@ -113,33 +113,33 @@ internal static class InvoicePdf
     {
         if (invoice.Totals is not { } t) return;
         var rows = new List<(string Label, string? Value, bool Bold)>();
-        if (invoice.AllowancesCharges.Count > 0) rows.Add(("Summe der Positionen", Number(t.LineTotal, 2), false));
-        rows.AddRange(invoice.AllowancesCharges.Select(ac => (Describe(ac), (string?)Signed(ac), false)));
-        rows.Add(("Summe netto", Number(t.NetTotal, 2), false));
-        rows.AddRange(invoice.Taxes.Select(x => ($"USt. {Number(x.Rate ?? 0)} % auf {Number(x.TaxableAmount, 2)}", Number(x.TaxAmount, 2), false)));
-        rows.Add(("Gesamtbetrag", Number(t.GrossTotal, 2), true));
-        if (t.Prepaid is not (null or 0)) rows.Add(("Bereits gezahlt", Number(-t.Prepaid, 2), false));
-        if (t.Rounding is not (null or 0)) rows.Add(("Rundung", Number(t.Rounding, 2), false));
-        if (t.Payable != t.GrossTotal) rows.Add(("Zahlbetrag", Number(t.Payable, 2), true));
+        if (invoice.Allowances().Count > 0) rows.Add(("Summe der Positionen", Number(t.LineNetTotal, 2), false));
+        rows.AddRange(invoice.Allowances().Select(ac => (Describe(ac), (string?)Signed(ac), false)));
+        rows.Add(("Summe netto", Number(t.TaxExclusiveAmount, 2), false));
+        rows.AddRange(invoice.Taxes().Select(x => ($"USt. {Number(x.Rate)} % auf {Number(x.TaxableAmount, 2)}", Number(x.TaxAmount, 2), false)));
+        rows.Add(("Gesamtbetrag", Number(t.TaxInclusiveAmount, 2), true));
+        if (t.PrepaidAmount is not (null or 0)) rows.Add(("Bereits gezahlt", Number(-t.PrepaidAmount, 2), false));
+        if (t.RoundingAmount is not (null or 0)) rows.Add(("Rundung", Number(t.RoundingAmount, 2), false));
+        if (t.PayableAmount != t.TaxInclusiveAmount) rows.Add(("Zahlbetrag", Number(t.PayableAmount, 2), true));
 
         page.Reserve(13 * rows.Count);
         foreach (var (label, value, bold) in rows)
         {
-            page.Write(Right, value is null ? null : $"{value} {invoice.Currency}", 9.5, bold, right: true);
+            page.Write(Right, value is null ? null : $"{value} {invoice.CurrencyCode}", 9.5, bold, right: true);
             page.Paragraph(label, 9.5, gap: 0, left: 300, right: Right - 85, bold: bold);
         }
         page.Y += 10;
-        foreach (var tax in invoice.Taxes) page.Paragraph(tax.ExemptionReason);
+        foreach (var tax in invoice.Taxes()) page.Paragraph(tax.ExemptionReason);
     }
 
-    private static void Payment(Layout page, Invoice invoice)
+    private static void PaymentInfo(Layout page, Invoice invoice)
     {
         if (invoice.Payment is not { } p) return;
-        if (p.DueDate is not null) page.Paragraph($"Zahlbar bis {Date(p.DueDate)}.", gap: 2);
-        page.Paragraph(p.Terms, gap: 2);
-        foreach (var d in p.CashDiscounts.Where(d => d.Percent > 0))
+        if (Date(p.Terms?.DueDate) is { } due) page.Paragraph($"Zahlbar bis {due}.", gap: 2);
+        page.Paragraph(p.Terms?.Description, gap: 2);
+        foreach (var d in p.Discounts().Where(d => d.Percent > 0))
         {
-            var until = Skonto.DaysOf(d, invoice) is { } days && d.Until is null ? $"innerhalb von {days} Tagen" : $"bis {Date(d.Until)}";
+            var until = Skonto.DaysOf(d, invoice) is { } days && d.DiscountDate is null ? $"innerhalb von {days} Tagen" : $"bis {Date(d.DiscountDate)}";
             page.Paragraph($"{Number(d.Percent)} % Skonto bei Zahlung {until}.", gap: 2);
         }
         if (PaymentMeans.IsDirectDebit(p.MeansCode))
@@ -147,20 +147,20 @@ internal static class InvoicePdf
         else if (PaymentMeans.IsCard(p.MeansCode))
             page.Paragraph(Join(" · ", "Zahlung per Karte", p.CardNumber, p.CardHolder), gap: 2);
         else
-            page.Paragraph(Join(" · ", Label("IBAN", p.Iban), Label("BIC", p.Bic), p.BankName, Label("Kontoinhaber", p.AccountName)), gap: 2);
-        page.Paragraph(Label("Verwendungszweck", p.Reference), gap: 2);
+            page.Paragraph(Join(" · ", Label("IBAN", p.BankAccount?.Iban), Label("BIC", p.BankAccount?.Bic), p.BankAccount?.BankName, Label("Kontoinhaber", p.BankAccount?.AccountName)), gap: 2);
+        page.Paragraph(Label("Verwendungszweck", invoice.Remittance()), gap: 2);
         page.Y += 6;
     }
 
-    private static string Describe(AllowanceCharge ac) =>
+    private static string Describe(AllowanceOrCharge ac) =>
         (ac.Reason ?? (ac.IsCharge ? "Zuschlag" : "Nachlass")) + (ac.Percent is { } p ? $" ({Number(p)} %)" : "");
 
-    private static string Signed(AllowanceCharge ac) => (ac.IsCharge ? "" : "−") + Number(ac.Amount ?? 0, 2);
+    private static string Signed(AllowanceOrCharge ac) => (ac.IsCharge ? "" : "−") + Number(ac.Amount ?? 0, 2);
 
     private static string? Number(decimal? value, int minimumDecimals = 0) =>
         value?.ToString(minimumDecimals == 2 ? "#,0.00####" : "#,0.######", German).Replace("-", "−");
 
-    private static string? Date(DateOnly? date) => date?.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
+    private static string? Date(string? date) => Internal.Text.Date(date)?.ToString("dd.MM.yyyy", CultureInfo.InvariantCulture);
 
     private static string? Label(string label, string? value) => value is null ? null : $"{label} {value}";
 

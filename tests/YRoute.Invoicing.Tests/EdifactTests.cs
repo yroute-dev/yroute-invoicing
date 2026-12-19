@@ -64,40 +64,40 @@ public class EdifactTests
     {
         var i = await Samples.Read(Message);
 
-        Assert.Equal(("381", "G-7", "EUR", "DE"), (i.TypeCode, i.Number, i.Currency, i.Language));
-        Assert.Equal((new DateOnly(2026, 1, 31), new DateOnly(2026, 1, 28)), (i.IssueDate, i.DeliveryDate));
-        Assert.Equal("Erste Zeile zweite Zeile", i.Notes.Single().Text);
+        Assert.Equal(("381", "G-7", "EUR", "DE"), (i.InvoiceType, i.InvoiceNumber, i.CurrencyCode, i.Language));
+        Assert.Equal(("2026-01-31", "2026-01-28"), (i.IssueDate, i.DeliveryDate));
+        Assert.Equal("Erste Zeile zweite Zeile", i.Note);
         Assert.Equal("B-1", i.PurchaseOrderReference);
-        Assert.Equal([ReferenceKind.Order, ReferenceKind.DeliveryNote], i.References.Select(r => r.Kind));
-        Assert.Equal(new DateOnly(2026, 1, 5), i.References[0].Date);
+        Assert.Equal([InvoiceReference.Order, InvoiceReference.DeliveryNote], i.References!.Select(r => r.DocumentType));
+        Assert.Equal("2026-01-05", i.References![0].IssueDate);
         Assert.Equal(("77", "APP", "5"), (i.Edifact!.ControlReference, i.Edifact.ApplicationReference, i.Edifact.MessageReference));
 
         // Released separators belong to the text.
         Assert.Equal("K+S Handel: Nord", i.Buyer!.Name);
         Assert.Equal("M'Stadt", i.Seller!.Address!.City);
         // Agency 92 is a number of the partners, not a GLN.
-        Assert.Equal((null, "100"), (i.Buyer.Gln, i.Buyer.Id));
+        Assert.Equal((null, "100"), (i.Buyer.Gln, i.Buyer.PartyId));
         Assert.Equal(("4000001000005", "DE123456789"), (i.Seller.Gln, i.Seller.VatId));
         Assert.Equal(("Vertrieb", "089 1", "v@muster.example", null), (i.Seller.ContactName, i.Seller.ContactPhone, i.Seller.ContactEmail, i.Seller.ElectronicAddress));
 
-        Assert.Equal(("DE89370400440532013000", "COBADEFFXXX", "Musterbank"), (i.Payment!.Iban, i.Payment.Bic, i.Payment.BankName));
-        Assert.Equal((new DateOnly(2026, 3, 2), new DateOnly(2026, 2, 1)), (i.Payment.DueDate, i.Payment.ValueDate));
-        var discount = Assert.Single(i.Payment.CashDiscounts);
-        Assert.Equal((3m, 14, new DateOnly(2026, 2, 14)), (discount.Percent, discount.Days, discount.Until));
+        Assert.Equal(("DE89370400440532013000", "COBADEFFXXX", "Musterbank"), (i.Payment!.BankAccount!.Iban, i.Payment.BankAccount.Bic, i.Payment.BankAccount.BankName));
+        Assert.Equal(("2026-03-02", "2026-02-01"), (i.Payment.Terms!.DueDate, i.Payment.Terms.MaturityDate));
+        var discount = Assert.Single(i.Payment.Terms.CashDiscounts!);
+        Assert.Equal((3m, 14, "2026-02-14"), (discount.Percent, discount.Days, discount.DiscountDate));
         Assert.Equal("CIP", i.DeliveryTerms);
 
-        var line = Assert.Single(i.Lines);
-        Assert.Equal(("4000001000012", "S-8", "Stuhl"), (line.Gtin, line.SellerItemId, line.Name));
-        Assert.Equal((2.5m, 3m, 40m, 1m, 100m, 17.1m), (line.Quantity, line.DeliveredQuantity, line.UnitPrice, line.PriceBaseQuantity, line.NetAmount, line.TaxAmount));
-        var order = Assert.Single(line.References);
-        Assert.Equal(("VN", ReferenceKind.Other, new DateOnly(2026, 1, 4)), (order.Qualifier, order.Kind, order.Date));
+        var line = Assert.Single(i.LineItems!);
+        Assert.Equal(("4000001000012", "S-8", "Stuhl"), (line.Gtin, line.ArticleNumber, line.Name));
+        Assert.Equal((2.5m, 3m, 40m, 1m, 100m, 17.1m), (line.Quantity, line.DeliveredQuantity, line.UnitPrice, line.PriceBaseQuantity, line.NetAmount, line.Tax!.Amount));
+        var order = Assert.Single(line.References!);
+        Assert.Equal(("VN", InvoiceReference.Other, "2026-01-04"), (order.RffQualifier, order.DocumentType, order.IssueDate));
 
         // The balance of allowances is negative in the file, the allowance itself is positive.
         Assert.Equal((100m, 10m, null, 90m, 17.1m, 107.1m, 107.1m),
-            (i.Totals!.LineTotal, i.Totals.AllowanceTotal, i.Totals.ChargeTotal, i.Totals.NetTotal, i.Totals.TaxTotal, i.Totals.GrossTotal, i.Totals.Payable));
-        var tax = Assert.Single(i.Taxes);
+            (i.Totals!.LineNetTotal, i.Totals.AllowanceTotal, i.Totals.ChargeTotal, i.Totals.TaxExclusiveAmount, i.Totals.TaxTotal, i.Totals.TaxInclusiveAmount, i.Totals.PayableAmount));
+        var tax = Assert.Single(i.TaxSummaries!);
         Assert.Equal(("S", 19m, 90m, 17.1m), (tax.Category, tax.Rate, tax.TaxableAmount, tax.TaxAmount));
-        Assert.Equal(("S", 19m, 10m), (i.AllowancesCharges.Single().TaxCategory, i.AllowancesCharges.Single().TaxRate, i.AllowancesCharges.Single().Percent));
+        Assert.Equal(("S", 19m, 10m), (i.AllowancesAndCharges!.Single().TaxCategory, i.AllowancesAndCharges!.Single().TaxRate, i.AllowancesAndCharges!.Single().Percent));
         Assert.DoesNotContain(InvoiceValidator.Validate(i), x => x.Severity == IssueSeverity.Error);
     }
 
@@ -112,7 +112,8 @@ public class EdifactTests
     public async Task A_zero_rate_without_category_is_not_guessed()
     {
         var i = await Samples.Read(Message.Replace("TAX+7+VAT+++:::19'", "TAX+7+VAT+++:::0'"));
-        Assert.Null(i.Taxes.Single().Category);
+        Assert.Equal("", i.TaxSummaries!.Single().Category);
+        Assert.Contains(InvoiceValidator.CheckTarget(i, InvoiceFormat.ZugferdXml), x => x.Code == "MISSING_TAX_CATEGORY");
     }
 
     [Fact]
@@ -120,7 +121,7 @@ public class EdifactTests
     {
         var text = "UNA|*,! ~UNB*UNOC|3*1|14*2|14*260131|1030*1~UNH*1*INVOIC|D|96A|UN~BGM*380*Ä!*1~UNT*3*1~UNZ*1*1~";
         var i = await Samples.Read(Encoding.Latin1.GetBytes(text));
-        Assert.Equal("Ä*1", i.Number);
+        Assert.Equal("Ä*1", i.InvoiceNumber);
     }
 
     [Fact]
@@ -135,14 +136,14 @@ public class EdifactTests
     {
         // Some systems break the line after every apostrophe, even inside a text.
         var i = await Samples.Read(Message.Replace(":::Stuhl '", ":::Press ?'\nn Go'"));
-        Assert.Equal("Press 'n Go", i.Lines[0].Name);
+        Assert.Equal("Press 'n Go", i.LineItems![0].Name);
     }
 
     [Fact]
     public async Task Several_messages_give_several_invoices()
     {
         var two = Encoding.UTF8.GetBytes(Message + "UNH+6+INVOIC:D:96A:UN'BGM+380+R-8+9'UNT+3+6'UNZ+2+77'");
-        Assert.Equal(["G-7", "R-8"], (await new InvoiceConverter().ReadAllAsync(two)).Select(i => i.Number));
+        Assert.Equal(["G-7", "R-8"], (await new InvoiceConverter().ReadAllAsync(two)).Select(i => i.InvoiceNumber));
         await Assert.ThrowsAsync<InvoiceFormatException>(() => Samples.Read(two));
     }
 

@@ -31,12 +31,11 @@ internal static class UblReader
         {
             SpecificationId = root.B("CustomizationID"),
             BusinessProcessId = root.B("ProfileID"),
-            Number = root.B("ID"),
+            InvoiceNumber = root.B("ID"),
             IssueDate = root.D("IssueDate"),
-            TypeCode = root.B(isCreditNote ? "CreditNoteTypeCode" : "InvoiceTypeCode"),
-            Currency = root.B("DocumentCurrencyCode"),
-            Notes = root.Elements(Ns.Cbc + "Note").Select(n => ReadNote(n.Value)).OfType<InvoiceNote>().ToList(),
-            BuyerReference = root.B("BuyerReference"),
+            InvoiceType = root.B(isCreditNote ? "CreditNoteTypeCode" : "InvoiceTypeCode"),
+            CurrencyCode = root.B("DocumentCurrencyCode"),
+            RoutingId = root.B("BuyerReference"),
             PurchaseOrderReference = root.A("OrderReference").B("ID"),
             SalesOrderReference = root.A("OrderReference").B("SalesOrderID"),
             ContractReference = root.A("ContractDocumentReference").B("ID"),
@@ -44,15 +43,18 @@ internal static class UblReader
             ProjectReference = root.A("ProjectReference").B("ID")
                 ?? (isCreditNote ? root.As("AdditionalDocumentReference").FirstOrDefault(d => d.B("DocumentTypeCode") == "50").B("ID") : null),
             TenderReference = root.A("OriginatorDocumentReference").B("ID"),
-            PeriodStart = period.D("StartDate"),
-            PeriodEnd = period.D("EndDate"),
+            BillingPeriodStart = period.D("StartDate"),
+            BillingPeriodEnd = period.D("EndDate"),
             Seller = ReadParty(root.A("AccountingSupplierParty").A("Party"), isSeller: true),
             Buyer = ReadParty(root.A("AccountingCustomerParty").A("Party"), isSeller: false),
             DeliveryDate = delivery.D("ActualDeliveryDate"),
             DeliveryTerms = root.A("DeliveryTerms").B("ID"),
-            AllowancesCharges = root.As("AllowanceCharge").Select(ReadAllowance).ToList(),
-            Lines = root.As(isCreditNote ? "CreditNoteLine" : "InvoiceLine").Select(l => ReadLine(l, lineQuantity)).ToList(),
+            PaymentReference = root.A("PaymentMeans").B("PaymentID"),
+            AllowancesAndCharges = root.As("AllowanceCharge").Select(ReadAllowance).OrNull(),
+            LineItems = root.As(isCreditNote ? "CreditNoteLine" : "InvoiceLine").Select((l, i) => ReadLine(l, lineQuantity, i + 1)).ToList(),
         };
+
+        foreach (var note in root.Elements(Ns.Cbc + "Note")) ReadNote(invoice, note.Value.Trim());
 
         if (location is not null || delivery.A("DeliveryParty") is not null)
         {
@@ -62,31 +64,31 @@ internal static class UblReader
             {
                 Name = delivery.A("DeliveryParty").A("PartyName").B("Name"),
                 Gln = isGln ? Text.Clean(id?.Value) : null,
-                Id = isGln ? null : Text.Clean(id?.Value),
-                IdScheme = isGln ? null : (string?)id?.Attribute("schemeID"),
+                PartyId = isGln ? null : Text.Clean(id?.Value),
+                PartyIdScheme = isGln ? null : (string?)id?.Attribute("schemeID"),
                 Address = ReadAddress(location.A("Address")),
             };
         }
 
         if (root.A("DespatchDocumentReference").B("ID") is { } despatch)
-            invoice.References.Add(new DocumentReference { Kind = ReferenceKind.DeliveryNote, Id = despatch });
+            (invoice.References ??= []).Add(new InvoiceReference { DocumentType = InvoiceReference.DeliveryNote, DocumentId = despatch });
         foreach (var r in root.As("BillingReference").Select(b => b.A("InvoiceDocumentReference")).OfType<XElement>())
-            invoice.References.Add(new DocumentReference { Kind = ReferenceKind.Invoice, Id = r.B("ID"), Date = r.D("IssueDate") });
+            (invoice.References ??= []).Add(new InvoiceReference { DocumentType = InvoiceReference.Invoice, DocumentId = r.B("ID"), IssueDate = r.D("IssueDate") });
 
         // A second TaxTotal without subtotals holds the VAT in the accounting currency of the seller.
         var taxTotals = root.As("TaxTotal").ToList();
         var taxTotal = taxTotals.FirstOrDefault(t => t.As("TaxSubtotal").Any())
-            ?? taxTotals.FirstOrDefault(t => (string?)t.Element(Ns.Cbc + "TaxAmount")?.Attribute("currencyID") == invoice.Currency)
+            ?? taxTotals.FirstOrDefault(t => (string?)t.Element(Ns.Cbc + "TaxAmount")?.Attribute("currencyID") == invoice.CurrencyCode)
             ?? taxTotals.FirstOrDefault();
-        invoice.Taxes = taxTotal.As("TaxSubtotal").Select(t =>
+        invoice.TaxSummaries = taxTotal.As("TaxSubtotal").Select(t =>
         {
             var category = t.A("TaxCategory");
-            return new TaxSubtotal
+            return new TaxSummary
             {
-                TaxableAmount = t.N("TaxableAmount"),
-                TaxAmount = t.N("TaxAmount"),
-                Category = category.B("ID"),
-                Rate = category.N("Percent"),
+                TaxableAmount = t.N("TaxableAmount") ?? 0,
+                TaxAmount = t.N("TaxAmount") ?? 0,
+                Category = category.B("ID") ?? "",
+                Rate = category.N("Percent") ?? 0,
                 ExemptionReason = category.B("TaxExemptionReason"),
                 ExemptionReasonCode = category.B("TaxExemptionReasonCode"),
             };
@@ -96,14 +98,14 @@ internal static class UblReader
         {
             invoice.Totals = new InvoiceTotals
             {
-                LineTotal = total.N("LineExtensionAmount"),
-                NetTotal = total.N("TaxExclusiveAmount"),
-                GrossTotal = total.N("TaxInclusiveAmount"),
+                LineNetTotal = total.N("LineExtensionAmount"),
+                TaxExclusiveAmount = total.N("TaxExclusiveAmount"),
+                TaxInclusiveAmount = total.N("TaxInclusiveAmount"),
                 AllowanceTotal = total.N("AllowanceTotalAmount"),
                 ChargeTotal = total.N("ChargeTotalAmount"),
-                Prepaid = total.N("PrepaidAmount"),
-                Rounding = total.N("PayableRoundingAmount"),
-                Payable = total.N("PayableAmount"),
+                PrepaidAmount = total.N("PrepaidAmount"),
+                RoundingAmount = total.N("PayableRoundingAmount"),
+                PayableAmount = total.N("PayableAmount"),
                 TaxTotal = taxTotal.N("TaxAmount"),
             };
         }
@@ -114,14 +116,16 @@ internal static class UblReader
         var due = root.D("DueDate") ?? means.D("PaymentDueDate");
         if (means is not null || terms.Count > 0 || due is not null)
         {
-            invoice.Payment = new Payment
+            invoice.Payment = new PaymentInformation
             {
                 MeansCode = means.B("PaymentMeansCode"),
                 MeansText = Text.Clean((string?)means?.Element(Ns.Cbc + "PaymentMeansCode")?.Attribute("name")),
-                Reference = means.B("PaymentID"),
-                Iban = account.B("ID"),
-                AccountName = account.B("Name"),
-                Bic = account.A("FinancialInstitutionBranch").B("ID"),
+                BankAccount = account is null ? null : new BankAccount
+                {
+                    Iban = account.B("ID"),
+                    AccountName = account.B("Name"),
+                    Bic = account.A("FinancialInstitutionBranch").B("ID"),
+                },
                 MandateReference = means.A("PaymentMandate").B("ID"),
                 DebitedIban = means.A("PaymentMandate").A("PayerFinancialAccount").B("ID"),
                 CreditorId = Text.Clean(new[] { root.A("AccountingSupplierParty").A("Party"), root.A("PayeeParty") }
@@ -129,22 +133,19 @@ internal static class UblReader
                     .FirstOrDefault(id => (string?)id?.Attribute("schemeID") == "SEPA")?.Value),
                 CardNumber = means.A("CardAccount").B("PrimaryAccountNumberID"),
                 CardHolder = means.A("CardAccount").B("HolderName"),
-                Terms = Text.Clean(string.Join("\n", terms)),
-                DueDate = due,
+                Terms = terms.Count == 0 && due is null ? null : new PaymentTerms { Description = Text.Clean(string.Join("\n", terms)), DueDate = due },
             };
-            Skonto.ExtractFromTerms(invoice.Payment);
+            if (invoice.Payment.Terms is { } found) Skonto.ExtractFromTerms(found);
         }
         return invoice;
     }
 
     /// <summary>UBL has no element for the subject code; the binding prefixes the text with "#AAI#".</summary>
-    private static InvoiceNote? ReadNote(string text)
+    private static void ReadNote(Invoice invoice, string text)
     {
-        text = text.Trim();
-        if (text.Length == 0) return null;
-        return text.Length > 5 && text[0] == '#' && text[4] == '#' && text[1..4].All(char.IsAsciiLetterUpper)
-            ? new InvoiceNote(text[5..].Trim(), text[1..4])
-            : new InvoiceNote(text);
+        if (text.Length > 5 && text[0] == '#' && text[4] == '#' && text[1..4].All(char.IsAsciiLetterUpper))
+            invoice.AddNote(text[5..], text[1..4]);
+        else invoice.AddNote(text);
     }
 
     private static Party? ReadParty(XElement? e, bool isSeller)
@@ -174,13 +175,13 @@ internal static class UblReader
             var scheme = (string?)id.Attribute("schemeID");
             if (scheme == "0088") party.Gln ??= Text.Clean(id.Value);
             else if (scheme == "SEPA") { /* creditor identifier for direct debits, not a party id */ }
-            else if (party.Id is null) (party.Id, party.IdScheme) = (Text.Clean(id.Value), scheme);
+            else if (party.PartyId is null) (party.PartyId, party.PartyIdScheme) = (Text.Clean(id.Value), scheme);
         }
         foreach (var tax in e.As("PartyTaxScheme"))
         {
             var id = tax.B("CompanyID");
-            if (tax.A("TaxScheme").B("ID") == "VAT" || !isSeller) party.VatId ??= id?.Replace(" ", "");
-            else party.TaxNumber ??= id;
+            if (tax.A("TaxScheme").B("ID") == "VAT" || !isSeller) party.AddTaxId(TaxRegistration.Vat, id?.Replace(" ", ""));
+            else party.AddTaxId(TaxRegistration.TaxNumber, id);
         }
         return party;
     }
@@ -191,50 +192,50 @@ internal static class UblReader
         Additional = e.B("AdditionalStreetName"),
         City = e.B("CityName"),
         PostalCode = e.B("PostalZone"),
-        Region = e.B("CountrySubentity"),
+        State = e.B("CountrySubentity"),
         CountryCode = e.A("Country").B("IdentificationCode"),
     };
 
-    private static AllowanceCharge ReadAllowance(XElement e) => new()
+    private static AllowanceOrCharge ReadAllowance(XElement e) => new()
     {
-        IsCharge = e.B("ChargeIndicator") is "true" or "1",
+        Type = e.B("ChargeIndicator") is "true" or "1" ? AllowanceOrCharge.Charge : AllowanceOrCharge.Allowance,
         Amount = e.N("Amount"),
         Percent = e.N("MultiplierFactorNumeric"),
         BaseAmount = e.N("BaseAmount"),
         Reason = e.B("AllowanceChargeReason"),
-        ReasonCode = e.B("AllowanceChargeReasonCode"),
+        Qualifier = e.B("AllowanceChargeReasonCode"),
         TaxCategory = e.A("TaxCategory").B("ID"),
         TaxRate = e.A("TaxCategory").N("Percent"),
     };
 
-    private static InvoiceLine ReadLine(XElement e, string quantityName)
+    private static LineItem ReadLine(XElement e, string quantityName, int number)
     {
         var item = e.A("Item");
         var price = e.A("Price");
         var quantity = e.Element(Ns.Cbc + quantityName);
         var period = e.A("InvoicePeriod");
         var category = item.A("ClassifiedTaxCategory");
-        return new InvoiceLine
+        return new LineItem
         {
-            Id = e.B("ID"),
+            Id = e.B("ID") ?? number.ToString(System.Globalization.CultureInfo.InvariantCulture),
             Note = e.B("Note"),
             Quantity = Text.Decimal(quantity?.Value),
             Unit = (string?)quantity?.Attribute("unitCode"),
             NetAmount = e.N("LineExtensionAmount"),
-            AccountingReference = e.B("AccountingCost"),
-            PeriodStart = period.D("StartDate"),
-            PeriodEnd = period.D("EndDate"),
+            AccountCode = e.B("AccountingCost"),
+            BillingPeriodStart = period.D("StartDate"),
+            BillingPeriodEnd = period.D("EndDate"),
             OrderLineReference = e.A("OrderLineReference").B("LineID"),
             ObjectId = e.A("DocumentReference").B("ID"),
-            AllowancesCharges = e.As("AllowanceCharge").Select(ReadAllowance).ToList(),
+            ObjectType = e.A("DocumentReference").B("DocumentTypeCode"),
+            AllowancesAndCharges = e.As("AllowanceCharge").Select(ReadAllowance).OrNull(),
             Name = item.B("Name"),
             Description = item.B("Description"),
-            BuyerItemId = item.A("BuyersItemIdentification").B("ID"),
-            SellerItemId = item.A("SellersItemIdentification").B("ID"),
+            BuyerReference = item.A("BuyersItemIdentification").B("ID"),
+            ArticleNumber = item.A("SellersItemIdentification").B("ID"),
             Gtin = item.A("StandardItemIdentification")?.Element(Ns.Cbc + "ID") is { } gtin
                 && (string?)gtin.Attribute("schemeID") is "0160" or null ? item.A("StandardItemIdentification").B("ID") : null,
-            TaxCategory = category.B("ID"),
-            TaxRate = category.N("Percent"),
+            Tax = ModelAccess.LineTax(category.B("ID"), category.N("Percent")),
             UnitPrice = price.N("PriceAmount"),
             PriceBaseQuantity = price.N("BaseQuantity"),
         };
@@ -244,5 +245,5 @@ internal static class UblReader
     private static IEnumerable<XElement> As(this XElement? e, string name) => e?.Elements(Ns.Cac + name) ?? [];
     private static string? B(this XElement? e, string name) => Text.Clean(e?.Element(Ns.Cbc + name)?.Value);
     private static decimal? N(this XElement? e, string name) => Text.Decimal(e?.Element(Ns.Cbc + name)?.Value);
-    private static DateOnly? D(this XElement? e, string name) => Text.Date(e?.Element(Ns.Cbc + name)?.Value);
+    private static string? D(this XElement? e, string name) => Text.Iso(e?.Element(Ns.Cbc + name)?.Value);
 }

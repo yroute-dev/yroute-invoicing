@@ -105,61 +105,60 @@ internal sealed record ExtractedInvoice(
 {
     public Invoice ToInvoice()
     {
-        var taxes = (Taxes ?? []).Select(t => new TaxSubtotal
+        var taxes = (Taxes ?? []).Select(t => new TaxSummary
         {
-            Category = t.TaxCategory ?? (t.TaxRate > 0 ? TaxCategories.Standard : null),
-            Rate = t.TaxRate,
-            TaxableAmount = t.TaxableAmount,
-            TaxAmount = t.TaxAmount,
+            Category = Text.Clean(t.TaxCategory) ?? (t.TaxRate > 0 ? TaxCategories.Standard : ""),
+            Rate = t.TaxRate ?? 0,
+            TaxableAmount = t.TaxableAmount ?? 0,
+            TaxAmount = t.TaxAmount ?? 0,
             ExemptionReason = Text.Clean(t.ExemptionReason),
         }).ToList();
         var invoice = new Invoice
         {
-            TypeCode = Text.Clean(TypeCode),
-            Number = Text.Clean(Number),
-            IssueDate = Text.Date(IssueDate),
-            DeliveryDate = Text.Date(DeliveryDate),
-            Currency = Text.Clean(Currency)?.ToUpperInvariant(),
+            InvoiceType = Text.Clean(TypeCode),
+            InvoiceNumber = Text.Clean(Number),
+            IssueDate = Text.Iso(IssueDate),
+            DeliveryDate = Text.Iso(DeliveryDate),
+            CurrencyCode = Text.Clean(Currency)?.ToUpperInvariant(),
             PurchaseOrderReference = Text.Clean(PurchaseOrderReference),
-            BuyerReference = Text.Clean(BuyerReference),
+            RoutingId = Text.Clean(BuyerReference),
+            PaymentReference = Text.Clean(PaymentReference),
             Seller = Seller?.ToParty(),
             Buyer = Buyer?.ToParty(),
-            Notes = (Notes ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => new InvoiceNote(n.Trim())).ToList(),
-            Lines = (Lines ?? []).Select(l => l.ToLine(PricesIncludeVat == true)).ToList(),
-            Taxes = taxes,
-            AllowancesCharges = (AllowancesCharges ?? []).Select(a => new AllowanceCharge
+            LineItems = (Lines ?? []).Select((l, i) => l.ToLine(PricesIncludeVat == true, i + 1)).ToList(),
+            TaxSummaries = taxes,
+            AllowancesAndCharges = (AllowancesCharges ?? []).Select(a => new AllowanceOrCharge
             {
-                IsCharge = a.IsCharge == true,
+                Type = a.IsCharge == true ? AllowanceOrCharge.Charge : AllowanceOrCharge.Allowance,
                 Amount = a.Amount is { } amount ? Math.Abs(amount) : null,
                 Percent = a.Percent,
                 Reason = Text.Clean(a.Reason),
-                TaxRate = a.TaxRate ?? (taxes.Count == 1 ? taxes[0].Rate : null),
-                TaxCategory = taxes.Count == 1 ? taxes[0].Category : a.TaxRate > 0 ? TaxCategories.Standard : null,
-            }).ToList(),
-            Payment = new Payment
+                TaxRate = a.TaxRate ?? (taxes.Count == 1 ? taxes[0].KnownRate() : null),
+                TaxCategory = taxes.Count == 1 ? Text.Clean(taxes[0].Category) : a.TaxRate > 0 ? TaxCategories.Standard : null,
+            }).OrNull(),
+            Payment = new PaymentInformation
             {
-                Iban = Text.Clean(Iban)?.Replace(" ", ""),
-                Bic = Text.Clean(Bic),
-                Reference = Text.Clean(PaymentReference),
-                Terms = Text.Clean(PaymentTerms),
-                DueDate = Text.Date(DueDate),
+                BankAccount = Text.Clean(Iban) is null && Text.Clean(Bic) is null ? null
+                    : new BankAccount { Iban = Text.Clean(Iban)?.Replace(" ", ""), Bic = Text.Clean(Bic) },
+                Terms = new PaymentTerms { Description = Text.Clean(PaymentTerms), DueDate = Text.Iso(DueDate) },
             },
         };
+        foreach (var note in Notes ?? []) invoice.AddNote(note);
         if (Text.Clean(CorrectedInvoiceNumber) is { } corrected)
-            invoice.References.Add(new DocumentReference { Kind = ReferenceKind.Invoice, Id = corrected });
+            invoice.References = [new InvoiceReference { DocumentType = InvoiceReference.Invoice, DocumentId = corrected }];
 
         // Printed sums win; only sums that are not printed are added up from what is.
-        decimal? Sum(bool charge) => invoice.AllowancesCharges.Where(a => a.IsCharge == charge).Sum(a => a.Amount ?? 0) is var s and not 0 ? s : null;
+        decimal? Sum(bool charge) => invoice.Allowances().Where(a => a.IsCharge == charge).Sum(a => a.Amount ?? 0) is var s and not 0 ? s : null;
         invoice.Totals = new InvoiceTotals
         {
-            LineTotal = (PricesIncludeVat == true ? null : LineTotal) ?? (invoice.Lines.Count > 0 ? invoice.Lines.Sum(l => l.NetAmount ?? 0) : null),
+            LineNetTotal = (PricesIncludeVat == true ? null : LineTotal) ?? (invoice.Lines().Count > 0 ? invoice.Lines().Sum(l => l.NetAmount ?? 0) : null),
             AllowanceTotal = Sum(false),
             ChargeTotal = Sum(true),
-            NetTotal = NetTotal ?? (taxes.Count > 0 ? taxes.Sum(t => t.TaxableAmount) : null),
+            TaxExclusiveAmount = NetTotal ?? (taxes.Count > 0 ? taxes.Sum(t => t.TaxableAmount) : null),
             TaxTotal = TaxTotal ?? (taxes.Count > 0 ? taxes.Sum(t => t.TaxAmount) : null),
-            GrossTotal = GrossTotal,
-            Prepaid = Prepaid,
-            Payable = Payable ?? GrossTotal - (Prepaid ?? 0),
+            TaxInclusiveAmount = GrossTotal,
+            PrepaidAmount = Prepaid,
+            PayableAmount = Payable ?? GrossTotal - (Prepaid ?? 0),
         };
         return invoice;
     }
@@ -169,12 +168,18 @@ internal sealed record ExtractedParty(
     string? Name, string? Street, string? AddressLine2, string? PostalCode, string? City, string? CountryCode, string? VatId, string? TaxNumber,
     string? CustomerOrSupplierNumber, string? RegisterNumber, string? ContactName, string? Phone, string? Email)
 {
-    public Party ToParty() => new()
+    public Party ToParty()
+    {
+        var party = Party();
+        party.AddTaxId(TaxRegistration.Vat, VatId?.Replace(" ", ""));
+        party.AddTaxId(TaxRegistration.TaxNumber, TaxNumber);
+        return party;
+    }
+
+    private Party Party() => new()
     {
         Name = Text.Clean(Name),
-        Id = Text.Clean(CustomerOrSupplierNumber),
-        VatId = Text.Clean(VatId)?.Replace(" ", ""),
-        TaxNumber = Text.Clean(TaxNumber),
+        PartyId = Text.Clean(CustomerOrSupplierNumber),
         RegistrationId = Text.Clean(RegisterNumber),
         ContactName = Text.Clean(ContactName),
         ContactPhone = Text.Clean(Phone),
@@ -194,32 +199,34 @@ internal sealed record ExtractedLine(
     string? Id, string? Name, string? Description, string? Gtin, string? SellerItemId, decimal? Quantity, string? Unit, decimal? UnitPrice,
     decimal? DiscountAmount, decimal? DiscountPercent, decimal? NetAmount, decimal? TaxRate, string? TaxCategory)
 {
-    public InvoiceLine ToLine(bool includesVat)
+    public LineItem ToLine(bool includesVat, int number)
     {
         // Gross prices are the one case that has to be calculated: every target format wants net prices.
         var factor = includesVat && TaxRate is { } rate ? 1 + rate / 100 : 1;
-        var line = new InvoiceLine
+        var line = new LineItem
         {
-            Id = Text.Clean(Id),
+            Id = Text.Clean(Id) ?? number.ToString(System.Globalization.CultureInfo.InvariantCulture),
             Name = Text.Clean(Name) ?? Text.Clean(Description),
             Description = Text.Clean(Name) is null ? null : Text.Clean(Description),
             Gtin = Text.Clean(Gtin)?.Replace(" ", ""),
-            SellerItemId = Text.Clean(SellerItemId),
+            ArticleNumber = Text.Clean(SellerItemId),
             Quantity = Quantity,
             Unit = Text.Clean(Unit),
             UnitPrice = UnitPrice is { } price ? factor == 1 ? price : Math.Round(price / factor, 6) : null,
             NetAmount = NetAmount is { } net ? Math.Round(net / factor, 2, MidpointRounding.AwayFromZero) : null,
-            TaxRate = TaxRate,
-            TaxCategory = Text.Clean(TaxCategory) ?? (TaxRate > 0 ? TaxCategories.Standard : null),
+            Tax = ModelAccess.LineTax(Text.Clean(TaxCategory) ?? (TaxRate > 0 ? TaxCategories.Standard : null), TaxRate),
         };
         if (DiscountAmount is { } discount and not 0)
         {
-            line.AllowancesCharges.Add(new AllowanceCharge
-            {
-                Amount = Math.Round(Math.Abs(discount) / factor, 2, MidpointRounding.AwayFromZero),
-                Percent = DiscountPercent,
-                Reason = "Rabatt",
-            });
+            line.AllowancesAndCharges =
+            [
+                new AllowanceOrCharge
+                {
+                    Amount = Math.Round(Math.Abs(discount) / factor, 2, MidpointRounding.AwayFromZero),
+                    Percent = DiscountPercent,
+                    Reason = "Rabatt",
+                },
+            ];
         }
         return line;
     }

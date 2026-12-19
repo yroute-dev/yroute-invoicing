@@ -1,7 +1,7 @@
 namespace YRoute.Invoicing;
 
 /// <summary>Document type codes (UNTDID 1001, BT-3).</summary>
-public static class InvoiceTypeCodes
+public static class DocumentTypeCodes
 {
     /// <summary>Partial invoice.</summary>
     public const string Partial = "326";

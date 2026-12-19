@@ -19,32 +19,34 @@ public class ValidationTests
 
     public static TheoryData<string, Action<Invoice>> Mistakes => new()
     {
-        { "MISSING_INVOICE_NUMBER", i => i.Number = " " },
+        { "MISSING_INVOICE_NUMBER", i => i.InvoiceNumber = " " },
         { "MISSING_ISSUE_DATE", i => i.IssueDate = null },
         { "MISSING_SELLER", i => i.Seller = null },
         { "MISSING_SELLER_NAME", i => i.Seller!.Name = null },
         { "MISSING_BUYER", i => i.Buyer = null },
-        { "MISSING_CURRENCY", i => i.Currency = null },
-        { "MISSING_PAYABLE_AMOUNT", i => i.Totals!.Payable = null },
-        { "MISSING_INVOICE_TYPE", i => i.TypeCode = null },
-        { "UNKNOWN_INVOICE_TYPE", i => i.TypeCode = "rechnung" },
-        { "FUTURE_ISSUE_DATE", i => (i.IssueDate, i.Payment) = (DateOnly.FromDateTime(DateTime.Today).AddDays(2), null) },
-        { "DUE_DATE_BEFORE_ISSUE_DATE", i => i.Payment!.DueDate = i.IssueDate!.Value.AddDays(-1) },
-        { "PERIOD_INVALID", i => (i.PeriodStart, i.PeriodEnd) = (new DateOnly(2026, 2, 1), new DateOnly(2026, 1, 1)) },
-        { "UNKNOWN_CURRENCY_CODE", i => i.Currency = "EURO" },
-        { "TAX_MISMATCH", i => i.Taxes[0].TaxAmount += 1 },
-        { "TAX_AMOUNT_MISMATCH", i => i.Taxes[0].Rate = 7 },
-        { "TAXABLE_AMOUNT_MISMATCH", i => i.Lines[1].TaxRate = 19 },
-        { "MISSING_PRECEDING_INVOICE", i => i.TypeCode = InvoiceTypeCodes.CreditNote },
-        { "NEGATIVE_TAX_RATE", i => i.Taxes[0].Rate = -19 },
+        { "MISSING_CURRENCY", i => i.CurrencyCode = null },
+        { "MISSING_PAYABLE_AMOUNT", i => i.Totals!.PayableAmount = null },
+        { "MISSING_INVOICE_TYPE", i => i.InvoiceType = null },
+        { "UNKNOWN_INVOICE_TYPE", i => i.InvoiceType = "rechnung" },
+        { "FUTURE_ISSUE_DATE", i => (i.IssueDate, i.Payment) = (DateTime.Today.AddDays(2).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), null) },
+        { "DUE_DATE_BEFORE_ISSUE_DATE", i => i.Payment!.Terms!.DueDate = "2026-01-30" },
+        { "INVALID_DATE", i => i.IssueDate = "31. Januar" },
+        { "INVALID_DATE", i => i.Payment!.Terms!.CashDiscounts![0].DiscountDate = "2026-02-30" },
+        { "PERIOD_INVALID", i => (i.BillingPeriodStart, i.BillingPeriodEnd) = ("2026-02-01", "2026-01-01") },
+        { "UNKNOWN_CURRENCY_CODE", i => i.CurrencyCode = "EURO" },
+        { "TAX_MISMATCH", i => i.TaxSummaries![0].TaxAmount += 1 },
+        { "TAX_AMOUNT_MISMATCH", i => i.TaxSummaries![0].Rate = 7 },
+        { "TAXABLE_AMOUNT_MISMATCH", i => i.LineItems![1].Tax!.Rate = 19 },
+        { "MISSING_PRECEDING_INVOICE", i => i.InvoiceType = DocumentTypeCodes.CreditNote },
+        { "NEGATIVE_TAX_RATE", i => i.TaxSummaries![0].Rate = -19 },
         { "NET_TOTAL_MISMATCH", i => i.Totals!.ChargeTotal = 50 },
-        { "GROSS_TOTAL_MISMATCH", i => (i.Totals!.GrossTotal, i.Totals.Payable) = (110, 110) },
-        { "PAYABLE_AMOUNT_MISMATCH", i => i.Totals!.Payable = 1 },
-        { "NO_LINE_ITEMS", i => i.Lines.Clear() },
-        { "LINE_ITEM_AMOUNT_MISMATCH", i => i.Lines[0].AllowancesCharges.Clear() },
-        { "LINE_SUM_MISMATCH", i => i.Totals!.LineTotal = null == i.Totals.LineTotal ? 0 : 80 },
-        { "INVALID_VAT_ID_FORMAT", i => i.Seller!.VatId = "1" },
-        { "INVALID_IBAN", i => i.Payment!.Iban = "DE89370400440532013001" },
+        { "GROSS_TOTAL_MISMATCH", i => (i.Totals!.TaxInclusiveAmount, i.Totals.PayableAmount) = (110, 110) },
+        { "PAYABLE_AMOUNT_MISMATCH", i => i.Totals!.PayableAmount = 1 },
+        { "NO_LINE_ITEMS", i => i.LineItems!.Clear() },
+        { "LINE_ITEM_AMOUNT_MISMATCH", i => i.LineItems![0].AllowancesAndCharges!.Clear() },
+        { "LINE_SUM_MISMATCH", i => i.Totals!.LineNetTotal = null == i.Totals.LineNetTotal ? 0 : 80 },
+        { "INVALID_VAT_ID_FORMAT", i => i.Seller!.SetTaxId(TaxRegistration.Vat, "1") },
+        { "INVALID_IBAN", i => i.Payment!.BankAccount!.Iban = "DE89370400440532013001" },
     };
 
     [Theory]
@@ -66,41 +68,41 @@ public class ValidationTests
         // All totals fit the wrong VAT, so that only the calculation itself gives it away.
         var invoice = Samples.Invoice();
         var d = (decimal)difference;
-        invoice.Taxes[0].TaxAmount += d;
+        invoice.TaxSummaries![0].TaxAmount += d;
         invoice.Totals!.TaxTotal += d;
-        invoice.Totals.GrossTotal += d;
-        invoice.Totals.Payable += d;
+        invoice.Totals.TaxInclusiveAmount += d;
+        invoice.Totals.PayableAmount += d;
 
         var issues = InvoiceValidator.Validate(invoice);
         if (severity is null) Assert.Empty(issues);
-        else Assert.Equal(("TAX_AMOUNT_MISMATCH", severity, "Taxes[0].TaxAmount"), Assert.Single(issues) is var i ? (i.Code, i.Severity, i.Field) : default);
+        else Assert.Equal(("TAX_AMOUNT_MISMATCH", severity, "TaxSummaries[0].TaxAmount"), Assert.Single(issues) is var i ? (i.Code, i.Severity, i.Field) : default);
     }
 
     [Fact]
     public void A_rate_without_a_group_in_the_breakdown_is_found()
     {
         var invoice = Samples.Invoice();
-        invoice.Taxes.RemoveAt(1);
-        Assert.Contains(InvoiceValidator.Validate(invoice), i => i is { Code: "TAXABLE_AMOUNT_MISMATCH", Field: "Taxes", Severity: IssueSeverity.Error });
+        invoice.TaxSummaries!.RemoveAt(1);
+        Assert.Contains(InvoiceValidator.Validate(invoice), i => i is { Code: "TAXABLE_AMOUNT_MISMATCH", Field: "TaxSummaries", Severity: IssueSeverity.Error });
     }
 
     [Fact]
-    public void Reduced_category_of_edifact_matches_standard() => Assert.Empty(Codes(i => i.Lines[1].TaxCategory = TaxCategories.Reduced));
+    public void Reduced_category_of_edifact_matches_standard() => Assert.Empty(Codes(i => i.LineItems![1].Tax!.Category = TaxCategories.Reduced));
 
     [Fact]
     public void Negative_amounts_are_compared_with_their_sign() => Assert.DoesNotContain("TAX_AMOUNT_MISMATCH",
-        Codes(i => (i.Taxes[0].TaxableAmount, i.Taxes[0].TaxAmount) = (-32.78m, -6.23m)));
+        Codes(i => (i.TaxSummaries![0].TaxableAmount, i.TaxSummaries![0].TaxAmount) = (-32.78m, -6.23m)));
 
     [Theory]
     [InlineData("381")]
     [InlineData("384")]
     public void Corrections_should_name_the_invoice(string type)
     {
-        Assert.Contains("MISSING_PRECEDING_INVOICE", Codes(i => i.TypeCode = type));
+        Assert.Contains("MISSING_PRECEDING_INVOICE", Codes(i => i.InvoiceType = type));
         Assert.Empty(Codes(i =>
         {
-            i.TypeCode = type;
-            i.References.Add(new DocumentReference { Kind = ReferenceKind.Invoice, Id = "RE-1" });
+            i.InvoiceType = type;
+            i.References = [new InvoiceReference { DocumentType = InvoiceReference.Invoice, DocumentId = "RE-1" }];
         }));
     }
 
@@ -115,9 +117,9 @@ public class ValidationTests
         Assert.Empty(InvoiceConverter.Write(Samples.Invoice(), format).Warnings);
 
         var invoice = Samples.Invoice();
-        invoice.Taxes[0].TaxAmount += 2;
-        invoice.Totals!.GrossTotal += 0.01m; // the official rules want totals to match to the cent
-        invoice.Payment!.Iban = "DE89370400440532013001";
+        invoice.TaxSummaries![0].TaxAmount += 2;
+        invoice.Totals!.TaxInclusiveAmount += 0.01m; // the official rules want totals to match to the cent
+        invoice.Payment!.BankAccount!.Iban = "DE89370400440532013001";
         var warnings = InvoiceConverter.Write(invoice, format).Warnings;
         Assert.All(warnings, w => Assert.Equal(IssueSeverity.Warning, w.Severity));
         Assert.Equal(["GROSS_TOTAL_MISMATCH", "INVALID_IBAN", "PAYABLE_AMOUNT_MISMATCH", "TAX_AMOUNT_MISMATCH", "TAX_MISMATCH"],
@@ -125,7 +127,7 @@ public class ValidationTests
     }
 
     [Fact]
-    public void Price_per_hundred_is_understood() => Assert.Empty(Codes(i => (i.Lines[1].UnitPrice, i.Lines[1].PriceBaseQuantity) = (2000, 100)));
+    public void Price_per_hundred_is_understood() => Assert.Empty(Codes(i => (i.LineItems![1].UnitPrice, i.LineItems![1].PriceBaseQuantity) = (2000, 100)));
 
     [Theory]
     [InlineData(null, true)]
@@ -139,25 +141,31 @@ public class ValidationTests
 
     public static TheoryData<string, Action<Invoice>> Gaps => new()
     {
-        { "MISSING_BUYER_REFERENCE", i => i.BuyerReference = null },
+        { "MISSING_BUYER_REFERENCE", i => i.RoutingId = null },
         { "MISSING_SELLER_CONTACT", i => i.Seller!.ContactName = null },
         { "MISSING_SELLER_PHONE", i => i.Seller!.ContactPhone = null },
         { "MISSING_SELLER_EMAIL", i => i.Seller!.ContactEmail = null },
         { "MISSING_BUYER_CITY", i => i.Buyer!.Address!.City = null },
-        { "MISSING_PAYMENT_MEANS", i => (i.Payment!.Iban, i.Payment.MeansCode) = (null, null) },
-        { "MISSING_IBAN", i => i.Payment!.Iban = null },
+        { "MISSING_PAYMENT_MEANS", i => (i.Payment!.BankAccount, i.Payment.MeansCode) = (null, null) },
+        { "MISSING_IBAN", i => i.Payment!.BankAccount!.Iban = null },
         { "MISSING_MANDATE", i => i.Payment!.MeansCode = "59" },
         { "MISSING_CREDITOR_ID", i => i.Payment!.MeansCode = "59" },
         { "MISSING_DEBITED_IBAN", i => i.Payment!.MeansCode = "59" },
         { "MISSING_CARD_NUMBER", i => i.Payment!.MeansCode = "48" },
-        { "MISSING_PAYMENT_TERMS", i => (i.Payment!.DueDate, i.Payment.Terms) = (null, null) },
-        { "MISSING_BUYER_ELECTRONIC_ADDRESS", i => (i.Buyer!.ElectronicAddress, i.Buyer.VatId) = (null, null) },
-        { "MISSING_TAX_CATEGORY", i => i.Lines[0].TaxCategory = null },
-        { "MISSING_EXEMPTION_REASON", i => (i.Taxes[0].Category, i.Taxes[0].Rate) = ("AE", 0) },
-        { "MISSING_ALLOWANCE_REASON", i => (i.AllowancesCharges[0].Reason, i.AllowancesCharges[0].ReasonCode) = (null, null) },
-        { "UNKNOWN_UNIT", i => i.Lines[0].Unit = "Karton" },
-        { "NEGATIVE_LINE_PRICE", i => i.Lines[0].UnitPrice = -1 },
-        { "MISSING_INVOICE_TYPE", i => i.TypeCode = null },
+        { "MISSING_PAYMENT_TERMS", i => i.Payment!.Terms = null },
+        { "MISSING_BUYER_ELECTRONIC_ADDRESS", i => (i.Buyer!.ElectronicAddress, i.Buyer.TaxRegistrations) = (null, null) },
+        { "MISSING_TAX_CATEGORY", i => i.LineItems![0].Tax = null },
+        { "MISSING_TAX_RATE", i => i.LineItems![0].Tax!.Rate = 0 },
+        { "MISSING_TAX_CATEGORY", i => i.TaxSummaries![0].Category = "" },
+        { "MISSING_TAX_RATE", i => i.TaxSummaries![0].Rate = 0 },
+        { "MISSING_TAXABLE_AMOUNT", i => i.TaxSummaries![0].TaxableAmount = 0 },
+        { "MISSING_TAX_AMOUNT", i => i.TaxSummaries![0].TaxAmount = 0 },
+        { "INVALID_DATE", i => i.DeliveryDate = "gestern" },
+        { "MISSING_EXEMPTION_REASON", i => (i.TaxSummaries![0].Category, i.TaxSummaries![0].Rate) = ("AE", 0) },
+        { "MISSING_ALLOWANCE_REASON", i => (i.AllowancesAndCharges![0].Reason, i.AllowancesAndCharges![0].Qualifier) = (null, null) },
+        { "UNKNOWN_UNIT", i => i.LineItems![0].Unit = "Karton" },
+        { "NEGATIVE_LINE_PRICE", i => i.LineItems![0].UnitPrice = -1 },
+        { "MISSING_INVOICE_TYPE", i => i.InvoiceType = null },
     };
 
     [Theory]
@@ -174,7 +182,7 @@ public class ValidationTests
     public void Unusual_types_are_a_warning_in_xrechnung()
     {
         var invoice = Samples.Invoice();
-        invoice.TypeCode = InvoiceTypeCodes.DebitNote;
+        invoice.InvoiceType = DocumentTypeCodes.DebitNote;
         Assert.Equal("TYPE_NOT_RECOMMENDED", Assert.Single(InvoiceConverter.Write(invoice, InvoiceFormat.XRechnungUbl).Warnings).Code);
         Assert.Empty(InvoiceConverter.Write(invoice, InvoiceFormat.ZugferdXml).Warnings);
     }

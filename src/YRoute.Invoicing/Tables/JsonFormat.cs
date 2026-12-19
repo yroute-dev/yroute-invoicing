@@ -4,7 +4,10 @@ using System.Text.Json.Serialization;
 
 namespace YRoute.Invoicing.Tables;
 
-/// <summary>The invoice itself as JSON: lossless, and the format to store invoices in.</summary>
+/// <summary>
+/// The invoice itself as JSON: lossless, and the format to store invoices in. Fields that applications add in derived classes
+/// are neither written nor read here.
+/// </summary>
 internal static class JsonFormat
 {
     public static byte[] Write(Invoice invoice) => JsonSerializer.SerializeToUtf8Bytes(invoice, InvoiceJson.Readable.Invoice);
@@ -13,7 +16,7 @@ internal static class JsonFormat
     {
         if (json.StartsWith("\uFEFF"u8)) json = json[3..];
         var invoice = JsonSerializer.Deserialize(json, InvoiceJson.Readable.Invoice);
-        return invoice is { Number: null, Lines.Count: 0, Totals: null } or null
+        return invoice is { InvoiceNumber: null, LineItems: null or { Count: 0 }, Totals: null } or null
             ? throw new InvoiceFormatException("The JSON document is not an invoice written by this library.")
             : invoice;
     }
@@ -29,6 +32,5 @@ internal sealed partial class InvoiceJson : JsonSerializerContext
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         // Keeps umlauts readable. The output is a file, never part of an HTML page.
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-        Converters = { new JsonStringEnumConverter<ReferenceKind>(JsonNamingPolicy.CamelCase) },
     });
 }

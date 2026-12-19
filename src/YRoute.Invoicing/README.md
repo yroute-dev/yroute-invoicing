@@ -20,8 +20,17 @@ The source format is detected from the content. Every conversion goes through on
 
 ```csharp
 Invoice invoice = await converter.ReadAsync(bytes);
-invoice.BuyerReference = "04011000-12345-34";
+invoice.RoutingId = "04011000-12345-34";   // buyer reference, Leitweg-ID
 InvoiceDocument xrechnung = InvoiceConverter.Write(invoice, InvoiceFormat.XRechnungUbl);
+```
+
+`Invoice` is made to be stored and extended. Its JSON names are stable, dates are texts (`yyyy-MM-dd`), and your own fields go into a derived class; the writers never put them into a file:
+
+```csharp
+public class StoredInvoice : Invoice
+{
+    public Guid Id { get; set; }
+}
 ```
 
 EDIFACT interchanges and DSFinV-K exports can hold several invoices; use `ReadAllAsync` for those.

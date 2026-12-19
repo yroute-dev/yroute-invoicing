@@ -37,9 +37,11 @@ internal static class Text
 
     public static string Iso(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
-    public static string? Iso(DateOnly? date) => date is { } d ? Iso(d) : null;
+    /// <summary>A date from any source as yyyy-MM-dd, null if it is none.</summary>
+    public static string? Iso(string? date) => Date(date) is { } d ? Iso(d) : null;
 
-    public static string Compact(DateOnly date) => date.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+    /// <summary>A date of the model as yyyyMMdd, null if it is none.</summary>
+    public static string? Compact(string? date) => Date(date)?.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
 }
 
 /// <summary>Units: UN/ECE recommendation 20 for EN 16931, plus the names people use.</summary>

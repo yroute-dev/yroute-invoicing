@@ -55,13 +55,13 @@ internal static class ExcelFormat
         var rows = new List<object?[]>
         {
             new object?[] { new Head("Rechnungsdaten") },
-            new object?[] { "Rechnungsnummer", i.Number },
-            new object?[] { "Rechnungsart", i.TypeCode },
-            new object?[] { "Rechnungsdatum", i.IssueDate },
-            new object?[] { "Lieferdatum", i.DeliveryDate },
-            new object?[] { "Währung", i.Currency },
+            new object?[] { "Rechnungsnummer", i.InvoiceNumber },
+            new object?[] { "Rechnungsart", i.InvoiceType },
+            new object?[] { "Rechnungsdatum", Text.Date(i.IssueDate) },
+            new object?[] { "Lieferdatum", Text.Date(i.DeliveryDate) },
+            new object?[] { "Währung", i.CurrencyCode },
             new object?[] { "Bestellnummer", i.PurchaseOrderReference },
-            new object?[] { "Käuferreferenz", i.BuyerReference },
+            new object?[] { "Käuferreferenz", i.RoutingId },
         };
         foreach (var (title, party) in new[] { ("Lieferant", i.Seller), ("Empfänger", i.Buyer) })
         {
@@ -79,15 +79,15 @@ internal static class ExcelFormat
         rows.AddRange(
         [
             [], [new Head("Summen")],
-            ["Nettobetrag", i.Totals?.NetTotal],
+            ["Nettobetrag", i.Totals?.TaxExclusiveAmount],
             ["Steuerbetrag", i.Totals?.TaxTotal],
-            ["Bruttobetrag", i.Totals?.GrossTotal],
-            ["Zahlbetrag", i.Totals?.Payable],
+            ["Bruttobetrag", i.Totals?.TaxInclusiveAmount],
+            ["Zahlbetrag", i.Totals?.PayableAmount],
             [], [new Head("Zahlung")],
-            ["Fällig am", i.Payment?.DueDate],
-            ["IBAN", i.Payment?.Iban],
-            ["BIC", i.Payment?.Bic],
-            ["Referenz", i.Payment?.Reference],
+            ["Fällig am", Text.Date(i.Payment?.Terms?.DueDate)],
+            ["IBAN", i.Payment?.BankAccount?.Iban],
+            ["BIC", i.Payment?.BankAccount?.Bic],
+            ["Referenz", i.Remittance()],
         ]);
         return rows;
     }
@@ -95,14 +95,14 @@ internal static class ExcelFormat
     private static List<object?[]> LineRows(Invoice i) =>
     [
         Heads("Pos.", "Artikelnummer", "GTIN", "Bezeichnung", "Beschreibung", "Menge", "Einheit", "Einzelpreis", "Nettobetrag", "Steuersatz %"),
-        .. i.Lines.Select(l => new object?[]
-            { l.Id, l.SellerItemId, l.Gtin, l.Name, l.Description, l.Quantity, l.Unit, l.UnitPrice, l.NetAmount, l.TaxRate }),
+        .. i.Lines().Select(l => new object?[]
+            { l.Id, l.ArticleNumber, l.Gtin, l.Name, l.Description, l.Quantity, l.Unit, l.UnitPrice, l.NetAmount, l.TaxRate() }),
     ];
 
     private static List<object?[]> TaxRows(Invoice i) =>
     [
         Heads("Kategorie", "Steuersatz %", "Nettobetrag", "Steuerbetrag", "Befreiungsgrund"),
-        .. i.Taxes.Select(t => new object?[] { t.Category, t.Rate, t.TaxableAmount, t.TaxAmount, t.ExemptionReason }),
+        .. i.Taxes().Select(t => new object?[] { t.Category, t.KnownRate(), t.TaxableAmount, t.TaxAmount, t.ExemptionReason }),
     ];
 
     private static object?[] Heads(params string[] names) => names.Select(n => (object?)new Head(n)).ToArray();

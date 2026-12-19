@@ -33,14 +33,12 @@ internal static class CiiReader
 
         var invoice = new Invoice
         {
-            Number = document.Val("ID"),
-            TypeCode = document.Val("TypeCode"),
+            InvoiceNumber = document.Val("ID"),
+            InvoiceType = document.Val("TypeCode"),
             IssueDate = document.El("IssueDateTime").DateVal(),
-            Notes = document.Els("IncludedNote").Where(n => n.Val("Content") is not null)
-                .Select(n => new InvoiceNote(n.Val("Content")!, n.Val("SubjectCode"))).ToList(),
             SpecificationId = context.El("GuidelineSpecifiedDocumentContextParameter").Val("ID"),
             BusinessProcessId = context.El("BusinessProcessSpecifiedDocumentContextParameter").Val("ID"),
-            BuyerReference = agreement.Val("BuyerReference"),
+            RoutingId = agreement.Val("BuyerReference"),
             SalesOrderReference = agreement.El("SellerOrderReferencedDocument").Val("IssuerAssignedID"),
             PurchaseOrderReference = agreement.El("BuyerOrderReferencedDocument").Val("IssuerAssignedID"),
             ContractReference = agreement.El("ContractReferencedDocument").Val("IssuerAssignedID"),
@@ -52,26 +50,28 @@ internal static class CiiReader
             Buyer = ReadParty(agreement.El("BuyerTradeParty")),
             DeliveryParty = ReadParty(delivery.El("ShipToTradeParty")),
             DeliveryDate = delivery.El("ActualDeliverySupplyChainEvent").El("OccurrenceDateTime").DateVal(),
-            Currency = settlement.Val("InvoiceCurrencyCode"),
+            CurrencyCode = settlement.Val("InvoiceCurrencyCode"),
             Invoicee = ReadParty(settlement.El("InvoiceeTradeParty")),
-            PeriodStart = period.El("StartDateTime").DateVal(),
-            PeriodEnd = period.El("EndDateTime").DateVal(),
-            AllowancesCharges = settlement.Els("SpecifiedTradeAllowanceCharge").Select(ReadAllowance).ToList(),
-            Lines = transaction.Els("IncludedSupplyChainTradeLineItem").Select(ReadLine).ToList(),
-            Taxes = settlement.Els("ApplicableTradeTax").Select(t => new TaxSubtotal
+            BillingPeriodStart = period.El("StartDateTime").DateVal(),
+            BillingPeriodEnd = period.El("EndDateTime").DateVal(),
+            PaymentReference = settlement.Val("PaymentReference"),
+            AllowancesAndCharges = settlement.Els("SpecifiedTradeAllowanceCharge").Select(ReadAllowance).OrNull(),
+            LineItems = transaction.Els("IncludedSupplyChainTradeLineItem").Select((l, i) => ReadLine(l, i + 1)).ToList(),
+            TaxSummaries = settlement.Els("ApplicableTradeTax").Select(t => new TaxSummary
             {
-                Category = t.Val("CategoryCode"),
-                Rate = t.Num("RateApplicablePercent"),
-                TaxableAmount = t.Num("BasisAmount"),
-                TaxAmount = t.Num("CalculatedAmount"),
+                Category = t.Val("CategoryCode") ?? "",
+                Rate = t.Num("RateApplicablePercent") ?? 0,
+                TaxableAmount = t.Num("BasisAmount") ?? 0,
+                TaxAmount = t.Num("CalculatedAmount") ?? 0,
                 ExemptionReason = t.Val("ExemptionReason"),
                 ExemptionReasonCode = t.Val("ExemptionReasonCode"),
             }).ToList(),
         };
 
-        AddReference(invoice, delivery.El("DespatchAdviceReferencedDocument"), ReferenceKind.DeliveryNote);
-        AddReference(invoice, delivery.El("DeliveryNoteReferencedDocument"), ReferenceKind.DeliveryNote);
-        foreach (var e in settlement.Els("InvoiceReferencedDocument")) AddReference(invoice, e, ReferenceKind.Invoice);
+        foreach (var note in document.Els("IncludedNote")) invoice.AddNote(note.Val("Content"), note.Val("SubjectCode"));
+        AddReference(invoice, delivery.El("DespatchAdviceReferencedDocument"), InvoiceReference.DeliveryNote);
+        AddReference(invoice, delivery.El("DeliveryNoteReferencedDocument"), InvoiceReference.DeliveryNote);
+        foreach (var e in settlement.Els("InvoiceReferencedDocument")) AddReference(invoice, e, InvoiceReference.Invoice);
 
         if (settlement.El("SpecifiedTradeSettlementHeaderMonetarySummation") is { } sum)
         {
@@ -79,16 +79,16 @@ internal static class CiiReader
             var tax = sum.Els("TaxTotalAmount").ToList();
             invoice.Totals = new InvoiceTotals
             {
-                LineTotal = sum.Num("LineTotalAmount"),
+                LineNetTotal = sum.Num("LineTotalAmount"),
                 ChargeTotal = sum.Num("ChargeTotalAmount"),
                 AllowanceTotal = sum.Num("AllowanceTotalAmount"),
-                NetTotal = sum.Num("TaxBasisTotalAmount"),
-                TaxTotal = Text.Decimal((tax.FirstOrDefault(t => (string?)t.Attribute("currencyID") == invoice.Currency)
+                TaxExclusiveAmount = sum.Num("TaxBasisTotalAmount"),
+                TaxTotal = Text.Decimal((tax.FirstOrDefault(t => (string?)t.Attribute("currencyID") == invoice.CurrencyCode)
                                          ?? tax.FirstOrDefault())?.Value),
-                Rounding = sum.Num("RoundingAmount"),
-                GrossTotal = sum.Num("GrandTotalAmount"),
-                Prepaid = sum.Num("TotalPrepaidAmount"),
-                Payable = sum.Num("DuePayableAmount"),
+                RoundingAmount = sum.Num("RoundingAmount"),
+                TaxInclusiveAmount = sum.Num("GrandTotalAmount"),
+                PrepaidAmount = sum.Num("TotalPrepaidAmount"),
+                PayableAmount = sum.Num("DuePayableAmount"),
             };
         }
 
@@ -96,35 +96,41 @@ internal static class CiiReader
         return invoice;
     }
 
-    private static Payment? ReadPayment(XElement? settlement)
+    private static PaymentInformation? ReadPayment(XElement? settlement)
     {
         var means = settlement.El("SpecifiedTradeSettlementPaymentMeans");
         var account = means.El("PayeePartyCreditorFinancialAccount");
         var bank = means.El("PayeeSpecifiedCreditorFinancialInstitution");
         var terms = settlement.Els("SpecifiedTradePaymentTerms").ToList();
-        if (means is null && terms.Count == 0 && settlement.Val("PaymentReference") is null) return null;
+        if (means is null && terms.Count == 0) return null;
 
-        var payment = new Payment
+        var payment = new PaymentInformation
         {
             MeansCode = means.Val("TypeCode"),
             MeansText = means.Val("Information"),
-            Reference = settlement.Val("PaymentReference"),
-            Iban = account.Val("IBANID") ?? account.Val("ProprietaryID"),
-            AccountName = account.Val("AccountName"),
-            Bic = bank.Val("BICID"),
-            BankName = bank.Val("Name"),
+            BankAccount = account is null && bank is null ? null : new BankAccount
+            {
+                Iban = account.Val("IBANID") ?? account.Val("ProprietaryID"),
+                AccountName = account.Val("AccountName"),
+                Bic = bank.Val("BICID"),
+                BankName = bank.Val("Name"),
+            },
             MandateReference = terms.Select(t => t.Val("DirectDebitMandateID")).FirstOrDefault(id => id is not null),
             CreditorId = settlement.Val("CreditorReferenceID"),
             DebitedIban = means.El("PayerPartyDebtorFinancialAccount").Val("IBANID"),
             CardNumber = means.El("ApplicableTradeSettlementFinancialCard").Val("ID"),
             CardHolder = means.El("ApplicableTradeSettlementFinancialCard").Val("CardholderName"),
-            Terms = Text.Clean(string.Join("\n", terms.Select(t => t.Val("Description")).OfType<string>())),
-            DueDate = terms.Select(t => t.El("DueDateDateTime").DateVal()).FirstOrDefault(d => d is not null),
+            Terms = terms.Count == 0 ? null : new PaymentTerms
+            {
+                Description = Text.Clean(string.Join("\n", terms.Select(t => t.Val("Description")).OfType<string>())),
+                DueDate = terms.Select(t => t.El("DueDateDateTime").DateVal()).FirstOrDefault(d => d is not null),
+            },
         };
-        Skonto.ExtractFromTerms(payment);
+        if (payment.Terms is null) return payment;
+        Skonto.ExtractFromTerms(payment.Terms);
         foreach (var discount in terms.Select(t => t.El("ApplicableTradePaymentDiscountTerms")).OfType<XElement>())
         {
-            payment.CashDiscounts.Add(new CashDiscount
+            (payment.Terms.CashDiscounts ??= []).Add(new CashDiscount
             {
                 Percent = discount.Num("CalculationPercent"),
                 BaseAmount = discount.Num("BasisAmount"),
@@ -134,10 +140,10 @@ internal static class CiiReader
         return payment;
     }
 
-    private static void AddReference(Invoice invoice, XElement? e, ReferenceKind kind)
+    private static void AddReference(Invoice invoice, XElement? e, string type)
     {
         if (e.Val("IssuerAssignedID") is { } id)
-            invoice.References.Add(new DocumentReference { Kind = kind, Id = id, Date = e.El("FormattedIssueDateTime").DateVal() });
+            (invoice.References ??= []).Add(new InvoiceReference { DocumentType = type, DocumentId = id, IssueDate = e.El("FormattedIssueDateTime").DateVal() });
     }
 
     private static Party? ReadParty(XElement? e)
@@ -155,8 +161,8 @@ internal static class CiiReader
             TradingName = legal.Val("TradingBusinessName"),
             Description = e.Val("Description"),
             Gln = Text.Clean(globals.FirstOrDefault(g => (string?)g.Attribute("schemeID") == "0088")?.Value),
-            Id = e.Val("ID") ?? Text.Clean(other?.Value),
-            IdScheme = e.Val("ID") is null ? (string?)other?.Attribute("schemeID") : null,
+            PartyId = e.Val("ID") ?? Text.Clean(other?.Value),
+            PartyIdScheme = e.Val("ID") is null ? (string?)other?.Attribute("schemeID") : null,
             RegistrationId = legal.Val("ID"),
             RegistrationIdScheme = (string?)legal.El("ID")?.Attribute("schemeID"),
             ElectronicAddress = Text.Clean(uri?.Value),
@@ -170,32 +176,32 @@ internal static class CiiReader
                 Additional = address.Val("LineTwo"),
                 PostalCode = address.Val("PostcodeCode"),
                 City = address.Val("CityName"),
-                Region = address.Val("CountrySubDivisionName"),
+                State = address.Val("CountrySubDivisionName"),
                 CountryCode = address.Val("CountryID"),
             },
         };
         foreach (var id in e.Els("SpecifiedTaxRegistration").Select(t => t.El("ID")).OfType<XElement>())
         {
             // "VA" is correct; "VAT" is a common mistake.
-            if ((string?)id.Attribute("schemeID") is "VA" or "VAT") party.VatId ??= Text.Clean(id.Value)?.Replace(" ", "");
-            else party.TaxNumber ??= Text.Clean(id.Value);
+            if ((string?)id.Attribute("schemeID") is "VA" or "VAT") party.AddTaxId(TaxRegistration.Vat, id.Value.Replace(" ", ""));
+            else party.AddTaxId(TaxRegistration.TaxNumber, id.Value);
         }
         return party;
     }
 
-    private static AllowanceCharge ReadAllowance(XElement e) => new()
+    private static AllowanceOrCharge ReadAllowance(XElement e) => new()
     {
-        IsCharge = e.El("ChargeIndicator")?.Value.Trim() is "true" or "1",
+        Type = e.El("ChargeIndicator")?.Value.Trim() is "true" or "1" ? AllowanceOrCharge.Charge : AllowanceOrCharge.Allowance,
         Amount = e.Num("ActualAmount"),
         Percent = e.Num("CalculationPercent"),
         BaseAmount = e.Num("BasisAmount"),
         Reason = e.Val("Reason"),
-        ReasonCode = e.Val("ReasonCode"),
+        Qualifier = e.Val("ReasonCode"),
         TaxCategory = e.El("CategoryTradeTax").Val("CategoryCode"),
         TaxRate = e.El("CategoryTradeTax").Num("RateApplicablePercent"),
     };
 
-    private static InvoiceLine ReadLine(XElement e)
+    private static LineItem ReadLine(XElement e, int number)
     {
         var document = e.El("AssociatedDocumentLineDocument");
         var product = e.El("SpecifiedTradeProduct");
@@ -205,29 +211,29 @@ internal static class CiiReader
         var settlement = e.El("SpecifiedLineTradeSettlement");
         var tax = settlement.El("ApplicableTradeTax");
         var period = settlement.El("BillingSpecifiedPeriod");
-        return new InvoiceLine
+        var item = settlement.Els("AdditionalReferencedDocument").FirstOrDefault(d => d.Val("TypeCode") is "130" or null);
+        return new LineItem
         {
-            Id = document.Val("LineID"),
+            Id = document.Val("LineID") ?? number.ToString(System.Globalization.CultureInfo.InvariantCulture),
             Note = document.El("IncludedNote").Val("Content"),
             Name = product.Val("Name"),
             Description = product.Val("Description"),
             Gtin = Text.Clean(product.Els("GlobalID").FirstOrDefault(g => (string?)g.Attribute("schemeID") == "0160")?.Value),
-            SellerItemId = product.Val("SellerAssignedID"),
-            BuyerItemId = product.Val("BuyerAssignedID"),
+            ArticleNumber = product.Val("SellerAssignedID"),
+            BuyerReference = product.Val("BuyerAssignedID"),
             OrderLineReference = agreement.El("BuyerOrderReferencedDocument").Val("LineID"),
             Quantity = Text.Decimal(quantity?.Value),
             Unit = (string?)quantity?.Attribute("unitCode"),
             UnitPrice = price.Num("ChargeAmount"),
             PriceBaseQuantity = price.Num("BasisQuantity"),
             NetAmount = settlement.El("SpecifiedTradeSettlementLineMonetarySummation").Num("LineTotalAmount"),
-            TaxCategory = tax.Val("CategoryCode"),
-            TaxRate = tax.Num("RateApplicablePercent"),
-            AllowancesCharges = settlement.Els("SpecifiedTradeAllowanceCharge").Select(ReadAllowance).ToList(),
-            ObjectId = settlement.Els("AdditionalReferencedDocument")
-                .FirstOrDefault(d => d.Val("TypeCode") is "130" or null).Val("IssuerAssignedID"),
-            AccountingReference = settlement.El("ReceivableSpecifiedTradeAccountingAccount").Val("ID"),
-            PeriodStart = period.El("StartDateTime").DateVal(),
-            PeriodEnd = period.El("EndDateTime").DateVal(),
+            Tax = ModelAccess.LineTax(tax.Val("CategoryCode"), tax.Num("RateApplicablePercent")),
+            AllowancesAndCharges = settlement.Els("SpecifiedTradeAllowanceCharge").Select(ReadAllowance).OrNull(),
+            ObjectId = item.Val("IssuerAssignedID"),
+            ObjectType = item.Val("TypeCode"),
+            AccountCode = settlement.El("ReceivableSpecifiedTradeAccountingAccount").Val("ID"),
+            BillingPeriodStart = period.El("StartDateTime").DateVal(),
+            BillingPeriodEnd = period.El("EndDateTime").DateVal(),
         };
     }
 
@@ -235,5 +241,5 @@ internal static class CiiReader
     private static IEnumerable<XElement> Els(this XElement? e, string name) => e?.Elements(Ns.Ram + name) ?? [];
     private static string? Val(this XElement? e, string name) => Text.Clean(e.El(name)?.Value);
     private static decimal? Num(this XElement? e, string name) => Text.Decimal(e.El(name)?.Value);
-    private static DateOnly? DateVal(this XElement? e) => Text.Date(e?.Value);
+    private static string? DateVal(this XElement? e) => Text.Iso(e?.Value);
 }

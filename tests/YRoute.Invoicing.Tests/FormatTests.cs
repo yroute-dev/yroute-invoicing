@@ -29,7 +29,7 @@ public class FormatTests
     public void Reduced_rate_is_category_s_in_en16931_and_stays_aa_in_edifact(InvoiceFormat format)
     {
         var invoice = Samples.Invoice();
-        (invoice.Lines[1].TaxCategory, invoice.Taxes[1].Category) = ("AA", "AA");
+        (invoice.LineItems![1].Tax!.Category, invoice.TaxSummaries![1].Category) = ("AA", "AA");
         Assert.DoesNotContain(">AA<", Utf8(Samples.Write(format, invoice)));
         Assert.Contains("TAX+7+VAT+++:::7+AA'", Encoding.Latin1.GetString(Samples.Write(InvoiceFormat.Edifact, invoice)));
     }
@@ -45,7 +45,7 @@ public class FormatTests
     public async Task Unknown_tax_category_is_kept_and_reported()
     {
         var invoice = await Samples.Read(Utf8(Samples.Write(InvoiceFormat.XRechnungUbl)).Replace("<cbc:ID>S</cbc:ID>", "<cbc:ID>Q</cbc:ID>"));
-        Assert.Equal("Q", invoice.Taxes[0].Category);
+        Assert.Equal("Q", invoice.TaxSummaries![0].Category);
         Assert.Contains(InvoiceValidator.CheckTarget(invoice, InvoiceFormat.ZugferdXml), i => i.Code == "UNKNOWN_TAX_CATEGORY");
     }
 
@@ -54,7 +54,7 @@ public class FormatTests
     {
         var invoice = Samples.Invoice();
         for (var i = 3; i < 90; i++)
-            invoice.Lines.Add(new InvoiceLine { Id = $"{i}", Name = $"Artikel {i}", Quantity = 1, Unit = "H87", UnitPrice = 0, NetAmount = 0, TaxCategory = "S", TaxRate = 19 });
+            invoice.LineItems!.Add(new LineItem { Id = $"{i}", Name = $"Artikel {i}", Quantity = 1, Unit = "H87", UnitPrice = 0, NetAmount = 0, Tax = new LineItemTax { Category = "S", Rate = 19 } });
         var bytes = Samples.Write(InvoiceFormat.Zugferd, invoice);
         if (Environment.GetEnvironmentVariable("INVOICING_ARTIFACTS") is { } folder) File.WriteAllBytes(Path.Combine(folder, "zugferd-long.pdf"), bytes);
 
@@ -75,7 +75,7 @@ public class FormatTests
     public void Characters_the_font_lacks_do_not_break_the_pdf()
     {
         var invoice = Samples.Invoice();
-        invoice.Lines[0].Name = "日本 \u0001 " + new string('x', 400);
+        invoice.LineItems![0].Name = "日本 \u0001 " + new string('x', 400);
         Assert.NotEmpty(Samples.Write(InvoiceFormat.Zugferd, invoice));
     }
 
@@ -83,7 +83,7 @@ public class FormatTests
     public void Csv_has_a_row_per_line_and_no_formulas()
     {
         var invoice = Samples.Invoice();
-        invoice.Lines[0].Name = "=HYPERLINK(\"http://x\";\"y\")";
+        invoice.LineItems![0].Name = "=HYPERLINK(\"http://x\";\"y\")";
         var bytes = Samples.Write(InvoiceFormat.Csv, invoice);
         var rows = Utf8(bytes[3..]).Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
 
@@ -148,15 +148,15 @@ public class FormatTests
         var invoices = await new InvoiceConverter().ReadAllAsync(content);
 
         Assert.Equal(InvoiceFormat.DsfinvK, InvoiceConverter.DetectFormat(content));
-        Assert.Equal(["101", "7"], invoices.Select(i => i.Number));
+        Assert.Equal(["101", "7"], invoices.Select(i => i.InvoiceNumber));
         var first = invoices[0];
         Assert.Equal(("Gasthaus Muster", "DE", "Gast; \"Stamm\""), (first.Seller!.Name, first.Seller.Address!.CountryCode, first.Buyer!.Name));
-        Assert.Equal([("1.1", 7m, 10m, 5m), ("1.2", 19m, 8.99m, 4.4958m)], first.Lines.Select(l => (l.Id, l.TaxRate, l.NetAmount, l.UnitPrice)).Select(x => (x.Id!, x.TaxRate!.Value, x.NetAmount!.Value, x.UnitPrice!.Value)));
-        Assert.Equal((18.99m, 2.41m, 21.4m, 0m), (first.Totals!.NetTotal, first.Totals.TaxTotal, first.Totals.GrossTotal, first.Totals.Payable));
+        Assert.Equal([("1.1", 7m, 10m, 5m), ("1.2", 19m, 8.99m, 4.4958m)], first.LineItems!.Select(l => (l.Id, l.Tax!.Rate, l.NetAmount!.Value, l.UnitPrice!.Value)));
+        Assert.Equal((18.99m, 2.41m, 21.4m, 0m), (first.Totals!.TaxExclusiveAmount, first.Totals.TaxTotal, first.Totals.TaxInclusiveAmount, first.Totals.PayableAmount));
         Assert.Equal(("55", "SIG=="), (first.CashRegister!.TseTransactionNumber, first.CashRegister.TseSignature));
         Assert.DoesNotContain(InvoiceValidator.Validate(first), i => i.Severity == IssueSeverity.Error);
         // Key 5 is "not subject to VAT", and a sale on account is still to be paid.
-        Assert.Equal((TaxCategories.NotSubject, 10m), (invoices[1].Lines.Single().TaxCategory, invoices[1].Totals!.Payable));
+        Assert.Equal((TaxCategories.NotSubject, 10m), (invoices[1].LineItems!.Single().Tax!.Category, invoices[1].Totals!.PayableAmount));
     }
 
     [Fact]
@@ -170,7 +170,7 @@ public class FormatTests
             ("vat.csv", "Z_KASSE_ID;Z_NR;UST_SCHLUESSEL;UST_SATZ\nK1;1;1;19,00"));
 
         var invoice = await Samples.Read(Export("1.190,00"));
-        Assert.Equal((1190m, 1000m, 19m), (invoice.Totals!.GrossTotal, invoice.Lines[0].NetAmount, invoice.Lines[0].TaxRate));
+        Assert.Equal((1190m, 1000m, 19m), (invoice.Totals!.TaxInclusiveAmount, invoice.LineItems![0].NetAmount, invoice.LineItems![0].Tax!.Rate));
         // An unreadable amount is an error, not an empty field.
         await Assert.ThrowsAsync<InvoiceFormatException>(() => Samples.Read(Export("abc")));
     }
