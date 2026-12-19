@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IsPackable>true</IsPackable>
+    <PackageId>YRoute.Invoicing</PackageId>
+    <Description>Read, validate, write and convert invoices: ZUGFeRD / Factur-X (PDF/A-3 and CII), XRechnung (UBL and CII), EDIFACT INVOIC (D96A, plain and XML), DSFinV-K, JSON, CSV and Excel. PDFs and scans can be read through any Microsoft.Extensions.AI chat client. Fully managed, no native dependencies.</Description>
+    <PackageTags>invoice;e-invoice;e-rechnung;zugferd;factur-x;xrechnung;en16931;ubl;cii;edifact;invoic;dsfinvk;converter</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="BitMiracle.LibTiff.NET" Version="2.4.649" />
+    <PackageReference Include="Microsoft.Extensions.AI.Abstractions" Version="11.1.0" />
+    <PackageReference Include="PdfPig" Version="0.1.16" />
+    <InternalsVisibleTo Include="YRoute.Invoicing.Tests" />
+    <EmbeddedResource Include="Fonts\*.ttf" LogicalName="%(Filename)%(Extension)" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="Fonts\OFL.txt" Pack="true" PackagePath="\licenses\NotoSans-OFL.txt" />
+  </ItemGroup>
+</Project>

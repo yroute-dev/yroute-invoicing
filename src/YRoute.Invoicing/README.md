@@ -1,0 +1,84 @@
+# YRoute.Invoicing
+
+Read, validate, write and convert invoices in .NET: **ZUGFeRD / Factur-X, XRechnung, EDIFACT INVOIC, DSFinV-K, JSON, CSV and Excel**, plus PDFs and scans through an AI model of your choice. Fully managed (net8.0, net10.0), no native dependencies, no web service.
+
+```
+dotnet add package YRoute.Invoicing
+```
+
+## Convert
+
+```csharp
+using YRoute.Invoicing;
+
+var converter = new InvoiceConverter();
+InvoiceDocument result = await converter.ConvertAsync(File.ReadAllBytes("invoice.edi"), InvoiceFormat.Zugferd);
+File.WriteAllBytes("invoice" + result.FileExtension, result.Content);
+```
+
+The source format is detected from the content. Every conversion goes through one model, `Invoice`, so you can also look at the data, change it, or create it yourself:
+
+```csharp
+Invoice invoice = await converter.ReadAsync(bytes);
+invoice.BuyerReference = "04011000-12345-34";
+InvoiceDocument xrechnung = InvoiceConverter.Write(invoice, InvoiceFormat.XRechnungUbl);
+```
+
+EDIFACT interchanges and DSFinV-K exports can hold several invoices; use `ReadAllAsync` for those.
+
+## Formats
+
+| `InvoiceFormat` | Read | Write | |
+|---|---|---|---|
+| `Zugferd` | ✔ | ✔ | PDF/A-3 with embedded CII XML (profile EN 16931) |
+| `ZugferdXml` | ✔ | ✔ | the same XML without the PDF |
+| `XRechnungUbl` | ✔ | ✔ | UBL 2.1, `Invoice` and `CreditNote` |
+| `XRechnungCii` | ✔ | ✔ | CII |
+| `Edifact` | ✔ | ✔ | INVOIC D96A / EAN008 |
+| `EdifactXml` | ✔ | ✔ | the same message as XML, as some EDI gateways deliver it |
+| `Json` | ✔ | ✔ | the `Invoice` model itself, lossless |
+| `DsfinvK` | ✔ | | cash register export (ZIP), one invoice per receipt |
+| `Csv`, `Excel` | | ✔ | for people and spreadsheets |
+| `Pdf`, `Image` | ✔ | | PDF without XML, TIFF, PNG, JPEG; needs an AI model |
+
+The text of the generated ZUGFeRD PDF is German.
+
+## Missing data
+
+The library never fills in invented values. If the target format requires something the invoice does not have, `Write` throws and tells you what:
+
+```csharp
+try
+{
+    InvoiceConverter.Write(invoice, InvoiceFormat.XRechnungUbl);
+}
+catch (InvoiceIncompleteException e)
+{
+    foreach (InvoiceIssue issue in e.Issues)
+        Console.WriteLine($"{issue.Code}: {issue.Message}");   // MISSING_BUYER_REFERENCE: …
+}
+```
+
+`InvoiceValidator.CheckTarget(invoice, format)` gives the same answer without writing. `InvoiceValidator.Validate(invoice)` checks the invoice itself: totals, tax, dates, IBAN, VAT ID.
+
+The generated files were tested with the official validators: KoSIT (XRechnung 3.0.2, EN 16931) and veraPDF (PDF/A-3b). The built-in checks catch the common problems, but they do not replace those validators for your own data.
+
+## PDFs and scans
+
+A PDF without embedded XML, or a scan, is read by any model that accepts files and is available as a [`Microsoft.Extensions.AI`](https://learn.microsoft.com/dotnet/ai/microsoft-extensions-ai) `IChatClient`:
+
+```csharp
+using YRoute.Invoicing.Ai;
+
+var reader = new AiInvoiceReader(chatClient);
+var converter = new InvoiceConverter(reader);          // reads every format now
+
+AiInvoiceResult scan = await reader.ReadAsync(bytes);  // or directly
+// scan.Invoice, scan.UncertainFields
+```
+
+The document is sent to that model, and to nobody else. Models make mistakes: run `InvoiceValidator.Validate` on the result and let somebody check it. Without a reader, such files are refused with an `InvoiceFormatException`.
+
+## License
+
+MIT. The package embeds [Noto Sans](https://fonts.google.com/noto) (SIL Open Font License 1.1, included in the package).

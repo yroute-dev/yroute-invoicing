@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/YRoute.Invoicing/YRoute.Invoicing.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/YRoute.Invoicing.Tests/YRoute.Invoicing.Tests.csproj" />
+  </Folder>
+</Solution>
