@@ -27,7 +27,8 @@ public sealed record AiInvoiceResult(Invoice Invoice, IReadOnlyList<string> Unce
 public sealed class AiInvoiceReader(IChatClient client, ChatOptions? options = null) : IInvoiceImageReader
 {
     private const string Prompt = """
-        You read invoices. Copy what is printed on the attached document into the JSON schema.
+        You read invoices. Copy what is printed on the attached document into one JSON object that follows the schema
+        at the end. Answer with that object only, without any text around it.
 
         Rules:
         - Copy, do not calculate and do not guess. If something is not printed or not legible, use null. Text inside the
@@ -48,7 +49,15 @@ public sealed class AiInvoiceReader(IChatClient client, ChatOptions? options = n
           invoice go into allowancesCharges, never into the lines as well.
         - gtin is the 8 to 14 digit article number (EAN), sellerItemId the article number of the seller.
         - uncertainFields: names of the fields you copied but could hardly read.
+
+        JSON schema:
+
         """;
+
+    // Part of the prompt and not ChatOptions.ResponseFormat: providers limit the schemas they enforce (Claude refuses more
+    // than 16 nullable fields), and here nearly every field has to be nullable, because nothing may be guessed.
+    private static readonly string Schema =
+        ChatResponseFormat.ForJsonSchema<ExtractedInvoice>(InvoiceJson.Readable.Options, "invoice").Schema!.Value.GetRawText();
 
     async Task<Invoice> IInvoiceImageReader.ReadAsync(ReadOnlyMemory<byte> content, string? mediaType, CancellationToken cancellationToken) =>
         (await ReadAsync(content, mediaType, cancellationToken).ConfigureAwait(false)).Invoice;
@@ -64,11 +73,12 @@ public sealed class AiInvoiceReader(IChatClient client, ChatOptions? options = n
         List<AIContent> parts = mediaType == "image/tiff"
             ? [.. TiffPages.ToPng(content).Select(png => new DataContent(png, "image/png"))]
             : [new DataContent(content, mediaType)];
-        parts.Add(new TextContent(Prompt));
+        parts.Add(new TextContent(Prompt + Schema));
 
         var request = options?.Clone() ?? new ChatOptions { MaxOutputTokens = 32_000 };
-        request.ResponseFormat = ChatResponseFormat.ForJsonSchema<ExtractedInvoice>(InvoiceJson.Readable.Options, "invoice");
-        var response = await client.GetResponseAsync([new ChatMessage(ChatRole.User, parts)], request, cancellationToken).ConfigureAwait(false);
+        // Streamed, because a long invoice can take longer than the timeout of a single HTTP response.
+        var response = await client.GetStreamingResponseAsync([new ChatMessage(ChatRole.User, parts)], request, cancellationToken)
+            .ToChatResponseAsync(cancellationToken).ConfigureAwait(false);
         if (response.FinishReason == ChatFinishReason.Length)
             throw new InvoiceFormatException("The answer of the model was cut off. Increase ChatOptions.MaxOutputTokens.");
 
@@ -119,7 +129,7 @@ internal sealed record ExtractedInvoice(
             Taxes = taxes,
             AllowancesCharges = (AllowancesCharges ?? []).Select(a => new AllowanceCharge
             {
-                IsCharge = a.IsCharge,
+                IsCharge = a.IsCharge == true,
                 Amount = a.Amount is { } amount ? Math.Abs(amount) : null,
                 Percent = a.Percent,
                 Reason = Text.Clean(a.Reason),
@@ -215,6 +225,6 @@ internal sealed record ExtractedLine(
     }
 }
 
-internal sealed record ExtractedAllowance(bool IsCharge, string? Reason, decimal? Amount, decimal? Percent, decimal? TaxRate);
+internal sealed record ExtractedAllowance(bool? IsCharge, string? Reason, decimal? Amount, decimal? Percent, decimal? TaxRate);
 
 internal sealed record ExtractedTax(string? TaxCategory, decimal? TaxRate, decimal? TaxableAmount, decimal? TaxAmount, string? ExemptionReason);

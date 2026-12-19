@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using BitMiracle.LibTiff.Classic;
 using Microsoft.Extensions.AI;
 using UglyToad.PdfPig.Content;
@@ -33,7 +34,9 @@ public class AiInvoiceReaderTests
         var result = await new AiInvoiceReader(client).ReadAsync(PlainPdf());
 
         Assert.Equal("application/pdf", client.Files.Single().MediaType);
-        Assert.IsType<ChatResponseFormatJson>(client.Options!.ResponseFormat);
+        // Claude refuses a schema of this size as ResponseFormat, so it has to be in the prompt.
+        Assert.Null(client.Options!.ResponseFormat);
+        Assert.Contains("\"uncertainFields\"", client.Text);
         var i = result.Invoice;
         Assert.Equal(["number"], result.UncertainFields);
         Assert.Equal(("381", "EUR", "DE123456789", "DE89370400440532013000"), (i.TypeCode, i.Currency, i.Seller!.VatId, i.Payment!.Iban));
@@ -59,6 +62,23 @@ public class AiInvoiceReaderTests
 
         Assert.Equal(["image/png", "image/png"], client.Files.Select(f => f.MediaType));
         Assert.Equal(new byte[] { 0, 0, 0, 30, 0, 0, 0, 20 }, client.Files[0].Data.ToArray()[16..24]); // width and height
+    }
+
+    [Fact]
+    public async Task Options_of_the_caller_are_kept()
+    {
+        var client = new FakeClient(Answer);
+        await new AiInvoiceReader(client, new ChatOptions { ModelId = "m", ResponseFormat = ChatResponseFormat.Json }).ReadAsync(PlainPdf());
+        Assert.Equal(("m", ChatResponseFormat.Json), (client.Options!.ModelId, client.Options.ResponseFormat));
+    }
+
+    /// <summary>Without an enforced schema a model may write numbers as text or leave a field empty.</summary>
+    [Fact]
+    public async Task Small_deviations_from_the_schema_are_read()
+    {
+        var answer = """Here it is: {"number":"1","grossTotal":"19.26","allowancesCharges":[{"isCharge":null,"amount":"2"}],"extra":1}""";
+        var invoice = (await new AiInvoiceReader(new FakeClient(answer)).ReadAsync(PlainPdf())).Invoice;
+        Assert.Equal((19.26m, 2m, false), (invoice.Totals!.GrossTotal, invoice.AllowancesCharges[0].Amount, invoice.AllowancesCharges[0].IsCharge));
     }
 
     [Theory]
@@ -95,16 +115,23 @@ public class AiInvoiceReaderTests
     private sealed class FakeClient(string answer, ChatFinishReason? reason = null) : IChatClient
     {
         public List<DataContent> Files { get; private set; } = [];
+        public string Text { get; private set; } = "";
         public ChatOptions? Options { get; private set; }
 
-        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages, ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
-            (Files, Options) = (messages.SelectMany(m => m.Contents).OfType<DataContent>().ToList(), options);
-            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, answer)) { FinishReason = reason ?? ChatFinishReason.Stop });
+            var contents = messages.SelectMany(m => m.Contents).ToList();
+            (Files, Text, Options) = (contents.OfType<DataContent>().ToList(), string.Concat(contents.OfType<TextContent>()), options);
+            await Task.Yield();
+            var half = answer.Length / 2;
+            yield return new ChatResponseUpdate(ChatRole.Assistant, answer[..half]);
+            yield return new ChatResponseUpdate(ChatRole.Assistant, answer[half..]) { FinishReason = reason ?? ChatFinishReason.Stop };
         }
 
-        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
     }
