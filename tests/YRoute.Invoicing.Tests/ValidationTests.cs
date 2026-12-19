@@ -33,6 +33,9 @@ public class ValidationTests
         { "PERIOD_INVALID", i => (i.PeriodStart, i.PeriodEnd) = (new DateOnly(2026, 2, 1), new DateOnly(2026, 1, 1)) },
         { "UNKNOWN_CURRENCY_CODE", i => i.Currency = "EURO" },
         { "TAX_MISMATCH", i => i.Taxes[0].TaxAmount += 1 },
+        { "TAX_AMOUNT_MISMATCH", i => i.Taxes[0].Rate = 7 },
+        { "TAXABLE_AMOUNT_MISMATCH", i => i.Lines[1].TaxRate = 19 },
+        { "MISSING_PRECEDING_INVOICE", i => i.TypeCode = InvoiceTypeCodes.CreditNote },
         { "NEGATIVE_TAX_RATE", i => i.Taxes[0].Rate = -19 },
         { "NET_TOTAL_MISMATCH", i => i.Totals!.ChargeTotal = 50 },
         { "GROSS_TOTAL_MISMATCH", i => (i.Totals!.GrossTotal, i.Totals.Payable) = (110, 110) },
@@ -50,6 +53,76 @@ public class ValidationTests
 
     [Fact]
     public void Rounding_differences_are_accepted() => Assert.Empty(Codes(i => i.Totals!.TaxTotal += 0.05m));
+
+    /// <summary>The official rules accept differences below 1.00 in the VAT breakdown.</summary>
+    [Theory]
+    [InlineData(0.05, null)]
+    [InlineData(0.06, IssueSeverity.Warning)]
+    [InlineData(0.99, IssueSeverity.Warning)]
+    [InlineData(1.00, IssueSeverity.Error)]
+    [InlineData(-1.00, IssueSeverity.Error)]
+    public void Wrong_vat_is_found(double difference, IssueSeverity? severity)
+    {
+        // All totals fit the wrong VAT, so that only the calculation itself gives it away.
+        var invoice = Samples.Invoice();
+        var d = (decimal)difference;
+        invoice.Taxes[0].TaxAmount += d;
+        invoice.Totals!.TaxTotal += d;
+        invoice.Totals.GrossTotal += d;
+        invoice.Totals.Payable += d;
+
+        var issues = InvoiceValidator.Validate(invoice);
+        if (severity is null) Assert.Empty(issues);
+        else Assert.Equal(("TAX_AMOUNT_MISMATCH", severity, "Taxes[0].TaxAmount"), Assert.Single(issues) is var i ? (i.Code, i.Severity, i.Field) : default);
+    }
+
+    [Fact]
+    public void A_rate_without_a_group_in_the_breakdown_is_found()
+    {
+        var invoice = Samples.Invoice();
+        invoice.Taxes.RemoveAt(1);
+        Assert.Contains(InvoiceValidator.Validate(invoice), i => i is { Code: "TAXABLE_AMOUNT_MISMATCH", Field: "Taxes", Severity: IssueSeverity.Error });
+    }
+
+    [Fact]
+    public void Reduced_category_of_edifact_matches_standard() => Assert.Empty(Codes(i => i.Lines[1].TaxCategory = TaxCategories.Reduced));
+
+    [Fact]
+    public void Negative_amounts_are_compared_with_their_sign() => Assert.DoesNotContain("TAX_AMOUNT_MISMATCH",
+        Codes(i => (i.Taxes[0].TaxableAmount, i.Taxes[0].TaxAmount) = (-32.78m, -6.23m)));
+
+    [Theory]
+    [InlineData("381")]
+    [InlineData("384")]
+    public void Corrections_should_name_the_invoice(string type)
+    {
+        Assert.Contains("MISSING_PRECEDING_INVOICE", Codes(i => i.TypeCode = type));
+        Assert.Empty(Codes(i =>
+        {
+            i.TypeCode = type;
+            i.References.Add(new DocumentReference { Kind = ReferenceKind.Invoice, Id = "RE-1" });
+        }));
+    }
+
+    /// <summary>A faulty invoice can be converted, but not without a word.</summary>
+    [Theory]
+    [InlineData(InvoiceFormat.XRechnungUbl)]
+    [InlineData(InvoiceFormat.XRechnungCii)]
+    [InlineData(InvoiceFormat.Zugferd)]
+    [InlineData(InvoiceFormat.ZugferdXml)]
+    public void Writing_reports_wrong_amounts(InvoiceFormat format)
+    {
+        Assert.Empty(InvoiceConverter.Write(Samples.Invoice(), format).Warnings);
+
+        var invoice = Samples.Invoice();
+        invoice.Taxes[0].TaxAmount += 2;
+        invoice.Totals!.GrossTotal += 0.01m; // the official rules want totals to match to the cent
+        invoice.Payment!.Iban = "DE89370400440532013001";
+        var warnings = InvoiceConverter.Write(invoice, format).Warnings;
+        Assert.All(warnings, w => Assert.Equal(IssueSeverity.Warning, w.Severity));
+        Assert.Equal(["GROSS_TOTAL_MISMATCH", "INVALID_IBAN", "PAYABLE_AMOUNT_MISMATCH", "TAX_AMOUNT_MISMATCH", "TAX_MISMATCH"],
+            warnings.Select(w => w.Code).Order(StringComparer.Ordinal));
+    }
 
     [Fact]
     public void Price_per_hundred_is_understood() => Assert.Empty(Codes(i => (i.Lines[1].UnitPrice, i.Lines[1].PriceBaseQuantity) = (2000, 100)));

@@ -25,6 +25,12 @@ public static class InvoiceValidator
 {
     private const decimal Tolerance = 0.05m;
 
+    // The official rules want totals to match to the cent (BR-CO-10 to BR-CO-16). Half a cent, because amounts are written with two decimals.
+    private const decimal Exact = 0.005m;
+
+    // From here on the official rules refuse the VAT breakdown (BR-CO-17, BR-S-08, BR-S-09).
+    private const decimal TaxLimit = 1m;
+
     private static readonly HashSet<string> Currencies =
     [
         .. ("AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP " +
@@ -36,7 +42,8 @@ public static class InvoiceValidator
 
     /// <summary>
     /// Checks whether the invoice is complete and adds up, independent of any format. Use it after reading, above all
-    /// after reading scans. Differences of up to 0.05 count as rounding.
+    /// after reading scans. Differences of up to 0.05 count as rounding. In the VAT breakdown, differences below 1.00 are
+    /// a warning, as the official rules accept them.
     /// </summary>
     public static IReadOnlyList<InvoiceIssue> Validate(Invoice invoice)
     {
@@ -55,18 +62,18 @@ public static class InvoiceValidator
             issues.Warn("UNKNOWN_CURRENCY_CODE", $"\"{currency}\" is no ISO 4217 currency code.", "Currency");
         if (invoice.Seller?.VatId is { } vat && (vat.Replace(" ", "").Length < 8 || !vat.Trim()[..2].All(char.IsAsciiLetter)))
             issues.Warn("INVALID_VAT_ID_FORMAT", $"The VAT id \"{vat}\" has an unexpected format.", "Seller.VatId");
-        if (Iban.Problem(invoice.Payment?.Iban) is { } problem) issues.Error("INVALID_IBAN", problem, "Payment.Iban");
-        if (Iban.Problem(invoice.Payment?.DebitedIban) is { } debited) issues.Error("INVALID_IBAN", debited, "Payment.DebitedIban");
 
-        CheckLines(invoice, issues);
-        CheckTotals(invoice, issues);
+        CheckIbans(invoice, issues);
+        CheckLines(invoice, issues, Tolerance);
+        CheckTaxes(invoice, issues);
+        CheckTotals(invoice, issues, Tolerance);
         return issues.List;
     }
 
     /// <summary>
     /// Checks what a format needs: for ZUGFeRD and XRechnung the mandatory data of EN 16931 and of the German rules.
-    /// <see cref="InvoiceConverter.Write"/> refuses to write if there is an error. It is not a replacement for the
-    /// official validator.
+    /// <see cref="InvoiceConverter.Write"/> refuses to write if there is an error. Wrong amounts and IBANs are warnings
+    /// here, so that a faulty invoice can still be converted. It is not a replacement for the official validator.
     /// </summary>
     public static IReadOnlyList<InvoiceIssue> CheckTarget(Invoice invoice, InvoiceFormat format)
     {
@@ -77,11 +84,13 @@ public static class InvoiceValidator
             case InvoiceFormat.Zugferd or InvoiceFormat.ZugferdXml:
                 CheckHeader(invoice, issues);
                 CheckEn16931(invoice, issues);
+                CheckAmounts(invoice, issues);
                 break;
             case InvoiceFormat.XRechnungUbl or InvoiceFormat.XRechnungCii:
                 CheckHeader(invoice, issues);
                 CheckEn16931(invoice, issues);
                 CheckXRechnung(invoice, issues);
+                CheckAmounts(invoice, issues);
                 break;
             case InvoiceFormat.Edifact or InvoiceFormat.EdifactXml:
                 CheckHeader(invoice, issues);
@@ -104,6 +113,28 @@ public static class InvoiceValidator
         else issues.Require(invoice.Seller.Name, "MISSING_SELLER_NAME", "The name of the seller is missing.", "Seller.Name");
         if (invoice.Buyer is null) issues.Error("MISSING_BUYER", "The buyer is missing.", "Buyer");
         else issues.Require(invoice.Buyer.Name, "MISSING_BUYER_NAME", "The name of the buyer is missing.", "Buyer.Name");
+
+        // Only a warning: a bonus, for example, is credited without a single invoice behind it.
+        if ((invoice.TypeCode == InvoiceTypeCodes.Corrected || InvoiceTypeCodes.IsCreditNote(invoice.TypeCode)) &&
+            !invoice.References.Any(r => r.Kind == ReferenceKind.Invoice && !string.IsNullOrWhiteSpace(r.Id)))
+            issues.Warn("MISSING_PRECEDING_INVOICE", "A credit note or corrected invoice should name the invoice it refers to (BG-3, BR-DE-26).", "References");
+    }
+
+    /// <summary>What <see cref="Validate"/> finds in the amounts, as warnings and as strict as the official rules.</summary>
+    private static void CheckAmounts(Invoice invoice, Issues issues)
+    {
+        var found = new Issues();
+        CheckIbans(invoice, found);
+        if (invoice.Lines.Count > 0) CheckLines(invoice, found, Exact);
+        CheckTaxes(invoice, found);
+        CheckTotals(invoice, found, Exact);
+        issues.List.AddRange(found.List.Select(i => i with { Severity = IssueSeverity.Warning }));
+    }
+
+    private static void CheckIbans(Invoice invoice, Issues issues)
+    {
+        if (Iban.Problem(invoice.Payment?.Iban) is { } problem) issues.Error("INVALID_IBAN", problem, "Payment.Iban");
+        if (Iban.Problem(invoice.Payment?.DebitedIban) is { } debited) issues.Error("INVALID_IBAN", debited, "Payment.DebitedIban");
     }
 
     private static void CheckEn16931(Invoice invoice, Issues issues)
@@ -223,7 +254,7 @@ public static class InvoiceValidator
             issues.Warn("PAYMENT_TERMS_NOT_WRITTEN", "The payment terms as text are not written; dates and cash discounts are.", "Payment.Terms");
     }
 
-    private static void CheckLines(Invoice invoice, Issues issues)
+    private static void CheckLines(Invoice invoice, Issues issues, decimal tolerance)
     {
         if (invoice.Lines.Count == 0)
         {
@@ -240,11 +271,49 @@ public static class InvoiceValidator
                 issues.Error("LINE_ITEM_AMOUNT_MISMATCH", Format($"Line {line.Id}: the net amount is {net:0.00}, but quantity and price give {expected:0.00}."), $"Lines[{i}].NetAmount");
         }
         var sum = invoice.Lines.Sum(l => l.NetAmount ?? 0);
-        if (invoice.Totals?.LineTotal is { } total && Math.Abs(sum - total) > Tolerance)
+        if (invoice.Totals?.LineTotal is { } total && Math.Abs(sum - total) > tolerance)
             issues.Error("LINE_SUM_MISMATCH", Format($"The lines add up to {sum:0.00}, but the sum of the lines is given as {total:0.00}."), "Totals.LineTotal");
     }
 
-    private static void CheckTotals(Invoice invoice, Issues issues)
+    private static void CheckTaxes(Invoice invoice, Issues issues)
+    {
+        for (var i = 0; i < invoice.Taxes.Count; i++)
+        {
+            if (invoice.Taxes[i] is not { Rate: { } rate and >= 0, TaxableAmount: { } taxable, TaxAmount: { } amount }) continue;
+            var expected = Math.Round(taxable * rate / 100, 2, MidpointRounding.AwayFromZero);
+            Compare(expected, amount, "TAX_AMOUNT_MISMATCH",
+                Format($"{rate:0.##} % VAT on {taxable:0.00} is {expected:0.00}, but the VAT amount is {amount:0.00}."), $"Taxes[{i}].TaxAmount");
+        }
+
+        // What the lines, allowances and charges say about each rate. Without their categories there is nothing to compare.
+        if (invoice.Taxes.Count == 0 || invoice.Lines.Count == 0 ||
+            invoice.Taxes.Any(t => t.Category is null || t.TaxableAmount is null) ||
+            invoice.Lines.Any(l => l.TaxCategory is null || l.NetAmount is null) ||
+            invoice.AllowancesCharges.Any(a => a.TaxCategory is null || a.Amount is null)) return;
+        var expectedByRate = invoice.Lines.Select(l => (Key: KeyOf(l.TaxCategory, l.TaxRate), Amount: l.NetAmount!.Value))
+            .Concat(invoice.AllowancesCharges.Select(a => (Key: KeyOf(a.TaxCategory, a.TaxRate), Amount: a.IsCharge ? a.Amount!.Value : -a.Amount!.Value)))
+            .ToLookup(x => x.Key, x => x.Amount);
+        var statedByRate = invoice.Taxes.ToLookup(t => KeyOf(t.Category, t.Rate), t => t.TaxableAmount!.Value);
+        foreach (var key in statedByRate.Select(g => g.Key).Union(expectedByRate.Select(g => g.Key)))
+        {
+            var (expected, stated) = (expectedByRate[key].Sum(), statedByRate[key].Sum());
+            var index = invoice.Taxes.FindIndex(t => KeyOf(t.Category, t.Rate) == key);
+            Compare(expected, stated, "TAXABLE_AMOUNT_MISMATCH",
+                Format($"The lines, allowances and charges with VAT category {key.Category} and {key.Rate:0.##} % add up to {expected:0.00}, but the VAT breakdown states {stated:0.00}."),
+                index < 0 ? "Taxes" : $"Taxes[{index}].TaxableAmount");
+        }
+
+        void Compare(decimal expected, decimal stated, string code, string message, string field)
+        {
+            var difference = Math.Abs(expected - stated);
+            if (difference >= TaxLimit) issues.Error(code, message, field);
+            else if (difference > Tolerance) issues.Warn(code, message, field);
+        }
+
+        static (string Category, decimal Rate) KeyOf(string? category, decimal? rate) => (TaxCategories.ToEn16931(category) ?? category!, rate ?? 0);
+    }
+
+    private static void CheckTotals(Invoice invoice, Issues issues, decimal tolerance)
     {
         foreach (var (tax, i) in invoice.Taxes.Select((t, i) => (t, i)))
         {
@@ -253,13 +322,13 @@ public static class InvoiceValidator
         if (invoice.Totals is not { } t) return;
 
         var taxes = invoice.Taxes.Sum(x => x.TaxAmount ?? 0);
-        if (invoice.Taxes.Count > 0 && t.TaxTotal is { } taxTotal && Math.Abs(taxes - taxTotal) > Tolerance)
+        if (invoice.Taxes.Count > 0 && t.TaxTotal is { } taxTotal && Math.Abs(taxes - taxTotal) > tolerance)
             issues.Error("TAX_MISMATCH", Format($"The VAT breakdown adds up to {taxes:0.00}, but the total VAT is {taxTotal:0.00}."), "Totals.TaxTotal");
-        if (t is { LineTotal: { } lines, NetTotal: { } net } && Math.Abs(lines - (t.AllowanceTotal ?? 0) + (t.ChargeTotal ?? 0) - net) > Tolerance)
+        if (t is { LineTotal: { } lines, NetTotal: { } net } && Math.Abs(lines - (t.AllowanceTotal ?? 0) + (t.ChargeTotal ?? 0) - net) > tolerance)
             issues.Error("NET_TOTAL_MISMATCH", Format($"Lines, allowances and charges give {lines - (t.AllowanceTotal ?? 0) + (t.ChargeTotal ?? 0):0.00}, but the total without VAT is {net:0.00}."), "Totals.NetTotal");
-        if (t is { NetTotal: { } n, TaxTotal: { } x, GrossTotal: { } gross } && Math.Abs(n + x - gross) > Tolerance)
+        if (t is { NetTotal: { } n, TaxTotal: { } x, GrossTotal: { } gross } && Math.Abs(n + x - gross) > tolerance)
             issues.Error("GROSS_TOTAL_MISMATCH", Format($"Net and VAT give {n + x:0.00}, but the total with VAT is {gross:0.00}."), "Totals.GrossTotal");
-        if (t is { GrossTotal: { } g, Payable: { } payable } && Math.Abs(g - (t.Prepaid ?? 0) + (t.Rounding ?? 0) - payable) > Tolerance)
+        if (t is { GrossTotal: { } g, Payable: { } payable } && Math.Abs(g - (t.Prepaid ?? 0) + (t.Rounding ?? 0) - payable) > tolerance)
             issues.Warn("PAYABLE_AMOUNT_MISMATCH", Format($"The amount due should be {g - (t.Prepaid ?? 0) + (t.Rounding ?? 0):0.00}, but is {payable:0.00}."), "Totals.Payable");
     }
 

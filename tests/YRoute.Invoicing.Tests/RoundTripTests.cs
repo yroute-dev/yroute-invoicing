@@ -77,6 +77,8 @@ public class RoundTripTests
             new AllowanceCharge { Amount = 2.37m, Percent = 3, ReasonCode = "XYZ", TaxCategory = "S", TaxRate = 19 },
             new AllowanceCharge { Amount = 1, Percent = 50, Reason = "Treue", TaxCategory = "S", TaxRate = 19 },
         ];
+        (invoice.Taxes[0].TaxableAmount, invoice.Taxes[0].TaxAmount) = (15.63m, 2.97m);
+        invoice.Totals = new InvoiceTotals { LineTotal = 87.78m, AllowanceTotal = 12.15m, NetTotal = 75.63m, TaxTotal = 7.17m, GrossTotal = 82.80m, Payable = 82.80m };
         var document = InvoiceConverter.Write(invoice, format);
 
         Assert.Equal("ALLOWANCE_PERCENT_NOT_WRITTEN", Assert.Single(document.Warnings).Code);

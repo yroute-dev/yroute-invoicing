@@ -61,6 +61,16 @@ catch (InvoiceIncompleteException e)
 
 `InvoiceValidator.CheckTarget(invoice, format)` gives the same answer without writing. `InvoiceValidator.Validate(invoice)` checks the invoice itself: totals, tax, dates, IBAN, VAT ID.
 
+`Write` refuses missing data, but not wrong data, so that a faulty invoice can still be converted. For ZUGFeRD and XRechnung it reports wrong totals, VAT amounts and IBANs, and credit notes without the invoice they refer to, in `InvoiceDocument.Warnings`. Look at them before you send an invoice of your own:
+
+```csharp
+InvoiceDocument document = InvoiceConverter.Write(invoice, InvoiceFormat.XRechnungUbl);
+foreach (InvoiceIssue warning in document.Warnings)
+    Console.WriteLine($"{warning.Code}: {warning.Message}");   // TAX_AMOUNT_MISMATCH: …
+```
+
+These warnings are as strict as the official rules: totals have to match to the cent, VAT amounts within 1.00. `Validate` is meant for invoices you receive and accepts rounding differences of up to 0.05 in the totals.
+
 The generated files were tested with the official validators: KoSIT (XRechnung 3.0.2, EN 16931) and veraPDF (PDF/A-3b). The built-in checks catch the common problems, but they do not replace those validators for your own data.
 
 ## PDFs and scans
