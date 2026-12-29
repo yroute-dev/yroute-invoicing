@@ -92,11 +92,18 @@ using YRoute.Invoicing.Ai;
 var reader = new AiInvoiceReader(chatClient);
 var converter = new InvoiceConverter(reader);          // reads every format now
 
-AiInvoiceResult scan = await reader.ReadAsync(bytes);  // or directly
+AiInvoiceResult? scan = await reader.ReadAsync(bytes); // or directly
 // scan.Invoice, scan.UncertainFields
 ```
 
-The document is sent to that model, and to nobody else. Models make mistakes: run `InvoiceValidator.Validate` on the result and let somebody check it. Without a reader, such files are refused with an `InvoiceFormatException`.
+The same call tells whether the document is an invoice at all: the result is `null` for offers, delivery notes, reminders, advertising and anything else that is no invoice, credit note or receipt. `null` never means "could not be read"; an illegible document is an `InvoiceFormatException`. `InvoiceConverter.ReadAsync` answers the same way, and recognises e-invoices without asking the model:
+
+```csharp
+Invoice? invoice = await converter.ReadAsync(bytes);
+if (invoice is null) { /* no invoice */ }
+```
+
+The document is sent to that model, and to nobody else. Models make mistakes: run `InvoiceValidator.Validate` on the result, let somebody check it, and do not delete a document only because the answer was `null`. Without a reader, such files are refused with an `InvoiceFormatException`.
 
 ## License
 

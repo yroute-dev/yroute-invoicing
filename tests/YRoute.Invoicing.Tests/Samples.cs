@@ -72,7 +72,7 @@ internal static class Samples
     public static byte[] Write(InvoiceFormat format, Invoice? invoice = null) =>
         InvoiceConverter.Write(invoice ?? Invoice(), format, Options).Content;
 
-    public static Task<Invoice> Read(byte[] content) => new InvoiceConverter().ReadAsync(content);
+    public static Task<Invoice> Read(byte[] content) => new InvoiceConverter().ReadAsync(content)!;
 
     public static Task<Invoice> Read(string content) => Read(Encoding.UTF8.GetBytes(content));
 

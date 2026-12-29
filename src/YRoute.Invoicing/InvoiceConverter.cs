@@ -89,16 +89,18 @@ public sealed class InvoiceConverter
     public static InvoiceFormat DetectFormat(ReadOnlyMemory<byte> content) => FormatDetector.Detect(content);
 
     /// <summary>Reads one invoice.</summary>
+    /// <returns>The invoice, or null if there is none in it: a PDF or scan of something else, or a cash register export without invoices.</returns>
     /// <exception cref="InvoiceFormatException">The content cannot be read, or holds more than one invoice.</exception>
-    public async Task<Invoice> ReadAsync(ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
+    public async Task<Invoice?> ReadAsync(ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
     {
         var all = await ReadAllAsync(content, cancellationToken).ConfigureAwait(false);
-        return all.Count == 1
-            ? all[0]
+        return all.Count <= 1
+            ? all.FirstOrDefault()
             : throw new InvoiceFormatException($"The file holds {all.Count} invoices. Use ReadAllAsync.");
     }
 
     /// <summary>Reads all invoices: EDIFACT interchanges and DSFinV-K exports often hold several.</summary>
+    /// <returns>The invoices; empty if there is none in it, e.g. for a PDF or scan of something else.</returns>
     /// <exception cref="InvoiceFormatException">The content cannot be read.</exception>
     public async Task<IReadOnlyList<Invoice>> ReadAllAsync(ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
     {
@@ -118,7 +120,7 @@ public sealed class InvoiceConverter
                     if (_imageReader is null)
                         throw new InvoiceFormatException(
                             "The file has no machine-readable invoice. Pass an IInvoiceImageReader, e.g. AiInvoiceReader, to read PDFs and scans.");
-                    return [await _imageReader.ReadAsync(content, MediaTypes.Of(content.Span), cancellationToken).ConfigureAwait(false)];
+                    return await _imageReader.ReadAsync(content, MediaTypes.Of(content.Span), cancellationToken).ConfigureAwait(false) is { } read ? [read] : [];
             }
         }
         catch (Exception e) when (e is System.Xml.XmlException or FormatException or InvalidDataException or System.Text.Json.JsonException)
@@ -159,7 +161,8 @@ public sealed class InvoiceConverter
     }
 
     /// <summary>Reads one invoice and writes it in another format.</summary>
+    /// <exception cref="InvoiceFormatException">The content cannot be read, or does not hold exactly one invoice.</exception>
     public async Task<InvoiceDocument> ConvertAsync(
         ReadOnlyMemory<byte> content, InvoiceFormat target, InvoiceWriteOptions? options = null, CancellationToken cancellationToken = default) =>
-        Write(await ReadAsync(content, cancellationToken).ConfigureAwait(false), target, options);
+        Write(await ReadAsync(content, cancellationToken).ConfigureAwait(false) ?? throw new InvoiceFormatException("The document is no invoice."), target, options);
 }

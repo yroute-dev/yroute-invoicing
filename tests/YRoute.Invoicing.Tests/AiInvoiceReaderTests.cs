@@ -37,7 +37,7 @@ public class AiInvoiceReaderTests
         // Claude refuses a schema of this size as ResponseFormat, so it has to be in the prompt.
         Assert.Null(client.Options!.ResponseFormat);
         Assert.Contains("\"uncertainFields\"", client.Text);
-        var i = result.Invoice;
+        var i = result!.Invoice;
         Assert.Equal(["number"], result.UncertainFields);
         Assert.Equal(("381", "EUR", "DE123456789", "DE89370400440532013000"), (i.InvoiceType, i.CurrencyCode, i.Seller!.VatId, i.Payment!.BankAccount!.Iban));
         // Gross prices become net, and the discount is counted once.
@@ -50,7 +50,7 @@ public class AiInvoiceReaderTests
     public async Task Converter_uses_the_reader_for_files_without_data()
     {
         Assert.Equal(InvoiceFormat.Pdf, InvoiceConverter.DetectFormat(PlainPdf()));
-        Assert.Equal("G-1", (await new InvoiceConverter(new AiInvoiceReader(new FakeClient(Answer))).ReadAsync(PlainPdf())).InvoiceNumber);
+        Assert.Equal("G-1", (await new InvoiceConverter(new AiInvoiceReader(new FakeClient(Answer))).ReadAsync(PlainPdf()))!.InvoiceNumber);
         await Assert.ThrowsAsync<InvoiceFormatException>(() => Samples.Read(PlainPdf()));
     }
 
@@ -77,15 +77,54 @@ public class AiInvoiceReaderTests
     public async Task Small_deviations_from_the_schema_are_read()
     {
         var answer = """Here it is: {"number":"1","grossTotal":"19.26","allowancesCharges":[{"isCharge":null,"amount":"2"}],"extra":1}""";
-        var invoice = (await new AiInvoiceReader(new FakeClient(answer)).ReadAsync(PlainPdf())).Invoice;
+        var invoice = (await new AiInvoiceReader(new FakeClient(answer)).ReadAsync(PlainPdf()))!.Invoice;
         Assert.Equal((19.26m, 2m, false), (invoice.Totals!.TaxInclusiveAmount, invoice.AllowancesAndCharges![0].Amount, invoice.AllowancesAndCharges![0].IsCharge));
     }
 
     [Theory]
     [InlineData("I cannot read this.")]
     [InlineData("{\"number\": }")]
+    [InlineData("{}")]
+    [InlineData("{\"documentType\":\"unreadable\"}")]
+    [InlineData("{\"documentType\":\"invoice\",\"number\":\"1\"}")]
     public async Task Useless_answers_are_errors(string answer) =>
         await Assert.ThrowsAsync<InvoiceFormatException>(() => new AiInvoiceReader(new FakeClient(answer)).ReadAsync(PlainPdf()));
+
+    [Theory]
+    [InlineData("offer")]
+    [InlineData("Payment_Reminder")]
+    [InlineData("something new")]
+    public async Task Other_documents_are_null_even_with_a_total(string type)
+    {
+        var reader = new AiInvoiceReader(new FakeClient($$"""{"documentType":"{{type}}","seller":{"name":"Muster GmbH"},"grossTotal":19.26}"""));
+        Assert.Null(await reader.ReadAsync(PlainPdf()));
+        Assert.Null(await new InvoiceConverter(reader).ReadAsync(PlainPdf()));
+        Assert.Empty(await new InvoiceConverter(reader).ReadAllAsync(PlainPdf()));
+        await Assert.ThrowsAsync<InvoiceFormatException>(() => new InvoiceConverter(reader).ConvertAsync(PlainPdf(), InvoiceFormat.Json));
+    }
+
+    /// <summary>A bad scan of an invoice must not get lost: it comes back with what is legible, and the validator names the rest.</summary>
+    [Theory]
+    [InlineData("invoice")]
+    [InlineData("credit_note")]
+    [InlineData("receipt")]
+    public async Task Incomplete_invoices_are_returned(string type)
+    {
+        var result = await new AiInvoiceReader(new FakeClient($$"""{"documentType":"{{type}}","seller":{"name":"Muster GmbH"} }""")).ReadAsync(PlainPdf());
+        Assert.Equal("Muster GmbH", result!.Invoice.Seller!.Name);
+        Assert.Contains(InvoiceValidator.Validate(result.Invoice), i => i.Severity == IssueSeverity.Error);
+    }
+
+    [Theory]
+    [InlineData("""[{"taxRate":19,"taxAmount":10.85}]""", "57.11")]
+    [InlineData("""[{"taxRate":19,"taxAmount":0.80},{"taxRate":7,"taxAmount":0.54}]""", null)]
+    public async Task A_net_amount_that_is_not_printed_is_never_zero(string taxes, string? net)
+    {
+        var answer = $$"""{"documentType":"receipt","grossTotal":67.96,"taxes":{{taxes}}}""";
+        var invoice = (await new AiInvoiceReader(new FakeClient(answer)).ReadAsync(PlainPdf()))!.Invoice;
+        Assert.Equal(net is null ? null : decimal.Parse(net, System.Globalization.CultureInfo.InvariantCulture), invoice.Totals!.TaxExclusiveAmount);
+        Assert.Equal("380", invoice.InvoiceType);
+    }
 
     [Fact]
     public async Task Answers_that_were_cut_off_are_errors() => await Assert.ThrowsAsync<InvoiceFormatException>(
