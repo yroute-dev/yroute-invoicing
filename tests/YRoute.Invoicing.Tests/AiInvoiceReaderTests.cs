@@ -12,6 +12,7 @@ public class AiInvoiceReaderTests
     private const string Answer = """
         ```json
         {"typeCode":"381","number":"G-1","issueDate":"2026-01-31","currency":"eur","pricesIncludeVat":true,
+         "purchaseOrderReference":"B-7","salesOrderReference":" MX4Q2LK9ZT ",
          "seller":{"name":"Muster GmbH","vatId":"DE 123456789"},"buyer":{"name":"Kunde"},
          "lines":[{"id":"1","name":"Buch","quantity":2,"unitPrice":10.70,"discountAmount":1.07,"netAmount":20.33,"taxRate":7}],
          "allowancesCharges":[{"isCharge":false,"amount":-1,"reason":"Treue"}],
@@ -39,6 +40,9 @@ public class AiInvoiceReaderTests
         Assert.Contains("\"uncertainFields\"", client.Text);
         var i = result!.Invoice;
         Assert.Equal(["number"], result.UncertainFields);
+        // The seller's order number is how shops and payment services name a purchase; it is asked for and kept apart.
+        Assert.Contains("\"salesOrderReference\"", client.Text);
+        Assert.Equal(("B-7", "MX4Q2LK9ZT"), (i.PurchaseOrderReference, i.SalesOrderReference));
         Assert.Equal(("381", "EUR", "DE123456789", "DE89370400440532013000"), (i.InvoiceType, i.CurrencyCode, i.Seller!.VatId, i.Payment!.BankAccount!.Iban));
         // Gross prices become net, and the discount is counted once.
         Assert.Equal((10m, 19m, 1m), (i.LineItems![0].UnitPrice, i.LineItems![0].NetAmount, i.LineItems![0].AllowancesAndCharges!.Single().Amount));
