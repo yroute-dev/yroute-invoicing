@@ -63,6 +63,9 @@ public sealed class AiInvoiceReader(IChatClient client, ChatOptions? options = n
         - A discount printed on a line goes into discountAmount of that line. Discounts, freight and other charges for the whole
           invoice go into allowancesCharges, never into the lines as well.
         - gtin is the 8 to 14 digit article number (EAN), sellerItemId the article number of the seller.
+        - salesOrderReference is the number the seller gave the order or purchase: the order ID or Bestellnummer of an online
+          shop, app store or marketplace, or an Auftragsnummer of the seller. purchaseOrderReference is the buyer's own order
+          number only. Both are not the invoice number; copy them even when they look like codes.
         - uncertainFields: names of the fields you copied but could hardly read.
 
         JSON schema:
@@ -115,7 +118,7 @@ public sealed class AiInvoiceReader(IChatClient client, ChatOptions? options = n
 /// <summary>The schema the model fills in: flat, and without anything that has to be calculated.</summary>
 internal sealed record ExtractedInvoice(
     string? DocumentType, string? TypeCode, string? Number, string? IssueDate, string? DeliveryDate, string? DueDate, string? Currency, bool? PricesIncludeVat,
-    string? PurchaseOrderReference, string? BuyerReference, string? CorrectedInvoiceNumber, ExtractedParty? Seller, ExtractedParty? Buyer,
+    string? PurchaseOrderReference, string? SalesOrderReference, string? BuyerReference, string? CorrectedInvoiceNumber, ExtractedParty? Seller, ExtractedParty? Buyer,
     List<ExtractedLine>? Lines, List<ExtractedAllowance>? AllowancesCharges, List<ExtractedTax>? Taxes, decimal? LineTotal, decimal? NetTotal,
     decimal? TaxTotal, decimal? GrossTotal, decimal? Prepaid, decimal? Payable, string? Iban, string? Bic, string? PaymentReference,
     string? PaymentTerms, List<string>? Notes, List<string>? UncertainFields)
@@ -152,6 +155,7 @@ internal sealed record ExtractedInvoice(
             DeliveryDate = Text.Iso(DeliveryDate),
             CurrencyCode = Text.Clean(Currency)?.ToUpperInvariant(),
             PurchaseOrderReference = Text.Clean(PurchaseOrderReference),
+            SalesOrderReference = Text.Clean(SalesOrderReference),
             RoutingId = Text.Clean(BuyerReference),
             PaymentReference = Text.Clean(PaymentReference),
             Seller = Seller?.ToParty(),
